@@ -13,6 +13,20 @@ try {
     $binary = Join-Path $root 'target/release/sonora.exe'
     $binaryVersion = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
     if ($binaryVersion -ne $version) { throw "Executable version $binaryVersion differs from $version." }
+    $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($binary))
+    try {
+        if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'The executable has no DOS header.' }
+        $reader.BaseStream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        $reader.BaseStream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw 'The executable is not a Windows x64 PE file.'
+        }
+        $reader.BaseStream.Position = $peOffset + 24 + 68
+        if ($reader.ReadUInt16() -ne 2) { throw 'The executable is not configured to run without a console.' }
+    } finally {
+        $reader.Dispose()
+    }
     if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root "target/sonoraplus-$version" }
     if (Test-Path -LiteralPath $OutputDirectory) { throw 'Use a new output directory to preserve previous packages.' }
     $output = New-Item -ItemType Directory -Path $OutputDirectory
