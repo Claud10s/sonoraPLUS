@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [sonoraPLUS 0.43.1] - 2026-10-19
+
 ### Added
 
 - Automatically keep received lyrics and provider alternatives as TXT/LRC and lossless JSON
@@ -37,6 +39,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Update notices now check sonoraPLUS releases instead of the original Sonora project.
+  Portable Windows builds open the sonoraPLUS release page to download the next version.
 - Windows development builds open without an extra console window.
 - The Spotify lyrics account controls have their own settings block, with readable wrapped instructions and no overlap with the next setting.
 - Spotify lyrics sign-in now requests the permission required by librespot to establish a session.

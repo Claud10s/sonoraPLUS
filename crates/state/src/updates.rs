@@ -8,19 +8,20 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{AppSettings, Io, join};
 
-const LATEST: &str = "https://api.github.com/repos/sonorahq/sonora/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/Claud10s/sonoraPLUS/releases/latest";
+const TAG_PREFIX: &str = "sonora-plus-";
 const INSTALLER: &str = match cfg!(target_arch = "aarch64") {
-    true => "Sonora-Setup-arm64.exe",
-    false => "Sonora-Setup.exe",
+    true => "SonoraPLUS-Setup-arm64.exe",
+    false => "SonoraPLUS-Setup.exe",
 };
 const SUMS: &str = "SHA256SUMS";
 const UNINSTALLER: &str = "unins000.exe";
 const RUNNING: &str = env!("CARGO_PKG_VERSION");
 const INSTALLABLE: bool = cfg!(target_os = "windows");
 const AGENT: &str = concat!(
-    "sonora/",
+    "sonoraPLUS/",
     env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
+    " (https://github.com/Claud10s/sonoraPLUS)"
 );
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,7 +173,12 @@ async fn latest(http: &reqwest::Client) -> Result<Option<Release>> {
         .await
         .context("cannot read the github release")?;
 
-    let version = published.tag_name.trim_start_matches('v').to_owned();
+    // Only numbered sonoraPLUS tags participate in updates. Historical date tags
+    // and upstream Sonora tags must not offer an unrelated build.
+    let Some(version) = published.tag_name.strip_prefix(TAG_PREFIX) else {
+        return Ok(None);
+    };
+    let version = version.to_owned();
     if !newer(&version, RUNNING) {
         return Ok(None);
     }
@@ -261,7 +267,10 @@ fn newer(offered: &str, running: &str) -> bool {
 }
 
 fn numbered(version: &str) -> Option<(u64, u64, u64)> {
-    let core = version.trim().split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    Some((parts.next()??, parts.next()??, parts.next()??))
+    let mut parts = version
+        .trim()
+        .split('.')
+        .map(|part| part.parse::<u64>().ok());
+    let number = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(number)
 }

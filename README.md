@@ -1,6 +1,7 @@
 ## sonoraPLUS para Windows
 
-Variante de Sonora con letras flotantes y mejoras propias, basada en Sonora 0.43.0.
+sonoraPLUS 0.43.1: variante con letras flotantes, biblioteca local, monitor y respaldos,
+basada en Sonora 0.43.0.
 
 - [Descargar sonoraPLUS para Windows de 64 bits (.exe)](https://github.com/Claud10s/sonoraPLUS/releases/latest/download/SonoraPLUS.exe)
 - [Descargar el paquete con las licencias (.zip)](https://github.com/Claud10s/sonoraPLUS/releases/latest/download/SonoraPLUS-Windows-x64.zip)
@@ -8,6 +9,9 @@ Variante de Sonora con letras flotantes y mejoras propias, basada en Sonora 0.43
 
 Cierra la versión anterior y abre `SonoraPLUS.exe`. No requiere instalador y abre sin terminal.
 La conexión independiente de Spotify para letras es experimental y su acceso aún no está validado.
+Las actualizaciones consultan exclusivamente las publicaciones de sonoraPLUS.
+Consulta la [guía de letras](docs/lyrics-library.md) y la
+[verificación de Spotify y publicación](docs/sonoraplus-release.md).
 
 ---
 
