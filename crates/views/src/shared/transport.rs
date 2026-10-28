@@ -1,7 +1,9 @@
+use std::time::Duration;
+
 use gpui::prelude::*;
 use gpui::{App, Entity, SharedString, div};
 use i18n::t;
-use state::{Playback, Queue, Repeat, Sonora};
+use state::{Elsewhere, Playback, Repeat, Sonora};
 use ui::{ActiveTheme as _, Button};
 
 use crate::shared::ambient;
@@ -19,6 +21,19 @@ pub(crate) fn floating_lyrics_button() -> Button {
         .on_click(|_, window, cx| {
             window.dispatch_action(Box::new(input::ToggleFloatingLyrics), cx);
         })
+}
+
+/// The other device playback is on, which the player shows instead of this app's own.
+pub(crate) fn steered(cx: &App) -> Option<Elsewhere> {
+    Sonora::global(cx).devices.read(cx).steered()
+}
+
+/// How far through `total` `elapsed` is, from 0 to 1.
+pub(crate) fn fraction(elapsed: Duration, total: Duration) -> f32 {
+    match total.is_zero() {
+        true => 0.,
+        false => (elapsed.as_secs_f32() / total.as_secs_f32()).clamp(0., 1.),
+    }
 }
 
 pub(crate) fn volume_icon(level: f32) -> &'static str {
@@ -70,29 +85,27 @@ pub(crate) fn like(track: Option<&music::Track>, playback: &Entity<Playback>, cx
 /// `big` is only true in fullscreen, where these buttons float over the ambient
 /// background and so blur their hover fills. Without that background, and on
 /// the flat player bar, the blur would show nothing.
-pub(crate) fn transport(
-    playback: &Entity<Playback>,
-    queue: &Entity<Queue>,
-    big: bool,
-    cx: &App,
-) -> impl IntoElement {
+pub(crate) fn transport(playback: &Entity<Playback>, big: bool, cx: &App) -> impl IntoElement {
     let frosted = big && ambient::shown(cx);
 
     div()
         .flex()
         .items_center()
         .gap_2()
-        .child(shuffle(queue, frosted, cx))
+        .child(shuffle(playback, frosted, cx))
         .child(previous(playback, frosted, cx))
         .child(toggle(playback, big, frosted, cx))
-        .child(next(playback, queue, frosted, cx))
+        .child(next(playback, frosted, cx))
         .child(repeat(playback, frosted, cx))
 }
 
 pub(crate) fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: &App) -> Button {
     let held = playback.read(cx);
-    let playing = held.wants_playing();
-    let idle = held.track().is_none();
+    let steered = steered(cx);
+    let playing = steered
+        .as_ref()
+        .map_or_else(|| held.wants_playing(), |remote| remote.state.playing);
+    let idle = held.track().is_none() && steered.is_none();
     let playback = playback.clone();
 
     let (id, icon, tooltip) = match playing {
@@ -112,29 +125,30 @@ pub(crate) fn toggle(playback: &Entity<Playback>, big: bool, frosted: bool, cx: 
         })
 }
 
-fn shuffle(queue: &Entity<Queue>, frosted: bool, cx: &App) -> Button {
+fn shuffle(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let theme = *cx.theme();
-    let on = queue.read(cx).shuffle();
-    let queue = queue.clone();
+    let on = playback.read(cx).shown_shuffle(cx);
+    let playback = playback.clone();
 
     Button::new("shuffle")
         .ghost()
         .when(frosted, Button::frosted)
         .small()
         .icon("icons/shuffle.svg")
+        .indicator(on)
         .tooltip_above("player-shuffle")
         .tint(match on {
             true => theme.primary,
             false => theme.muted_foreground,
         })
         .on_click(move |_, _, cx| {
-            queue.update(cx, |queue, cx| queue.toggle_shuffle(cx));
+            playback.update(cx, |playback, cx| playback.toggle_shuffle(cx));
         })
 }
 
 fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
     let theme = *cx.theme();
-    let repeat = playback.read(cx).repeat();
+    let repeat = playback.read(cx).shown_repeat(cx);
     let playback = playback.clone();
 
     Button::new("repeat")
@@ -145,6 +159,7 @@ fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
             Repeat::One => "icons/repeat-one.svg",
             _ => "icons/repeat.svg",
         })
+        .indicator(repeat != Repeat::Off)
         .tooltip_above(match repeat {
             Repeat::Off => "player-repeat",
             Repeat::All => "player-repeat-all",
@@ -160,7 +175,8 @@ fn repeat(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
 }
 
 fn previous(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
-    let enabled = playback.read(cx).has_previous(cx);
+    let queue = playback.read(cx).shown_queue(cx);
+    let enabled = !queue.editable() || queue.sections.current || queue.sections.past > 0;
     let playback = playback.clone();
 
     Button::new("previous")
@@ -175,8 +191,9 @@ fn previous(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
         })
 }
 
-fn next(playback: &Entity<Playback>, queue: &Entity<Queue>, frosted: bool, cx: &App) -> Button {
-    let enabled = queue.read(cx).has_next();
+fn next(playback: &Entity<Playback>, frosted: bool, cx: &App) -> Button {
+    let queue = playback.read(cx).shown_queue(cx);
+    let enabled = !queue.editable() || queue.sections.upcoming > 0;
     let playback = playback.clone();
 
     Button::new("next")

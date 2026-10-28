@@ -332,6 +332,7 @@ impl LyricBook {
             .providers
             .iter()
             .filter(|p| settings.lyrics_provider_enabled(p.name()))
+            .filter(|p| !crate::Network::offline(cx) || p.name() == music::lyrics::LOCAL)
             .filter(|p| {
                 p.name() != music::lyrics::LOCAL
                     || music::is_local_id(row.track.id.as_deref().unwrap_or_default())

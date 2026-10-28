@@ -17,6 +17,8 @@ pub struct Popup {
     at: Point<Pixels>,
     menu: Menu,
     close: Option<Close>,
+    above: bool,
+    sticky: bool,
 }
 
 impl Popup {
@@ -25,7 +27,23 @@ impl Popup {
             at,
             menu,
             close: None,
+            above: false,
+            sticky: false,
         }
+    }
+
+    /// Opens the panel upward, ending at `at` rather than starting there, for a popup that
+    /// belongs to something along the bottom of the window.
+    pub fn above(mut self) -> Self {
+        self.above = true;
+        self
+    }
+
+    /// Keeps the panel open after an item is picked, for a menu of toggles the listener may flip
+    /// several of in a row. A click outside still closes it.
+    pub fn sticky(mut self) -> Self {
+        self.sticky = true;
+        self
     }
 
     pub fn on_close(mut self, handler: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
@@ -42,8 +60,18 @@ impl Styled for Popup {
 
 impl RenderOnce for Popup {
     fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        let Self { at, menu, close } = self;
+        let Self {
+            at,
+            menu,
+            close,
+            above,
+            sticky,
+        } = self;
         let menu = menu.pressed_at(at);
+        let (menu, nudge) = match above {
+            true => (menu.above(), point(NUDGE, -NUDGE)),
+            false => (menu, point(NUDGE, NUDGE)),
+        };
         let menu = match close {
             None => menu,
             Some(close) => {
@@ -51,9 +79,12 @@ impl RenderOnce for Popup {
                 let outside = close.clone();
                 let toggled = close.clone();
                 let searches = menu.searches();
+                let menu = match sticky {
+                    true => menu,
+                    false => menu.on_action(move |_, window, cx| close(&(), window, cx)),
+                };
 
                 menu.on_dismiss(move |_, window, cx| outside(&(), window, cx))
-                    .on_action(move |_, window, cx| close(&(), window, cx))
                     .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                         cx.stop_propagation();
                         menu::release(&searches, window, cx);
@@ -63,7 +94,7 @@ impl RenderOnce for Popup {
         };
 
         anchored()
-            .position(at + point(NUDGE, NUDGE))
+            .position(at + nudge)
             .snap_to_window_with_margin(MARGIN)
             .child(menu)
     }

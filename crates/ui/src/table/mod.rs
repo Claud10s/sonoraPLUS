@@ -3,6 +3,7 @@ mod layout;
 use std::cell::Cell as StdCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
@@ -12,13 +13,16 @@ use gpui::{
     Window, actions, div, point, px, svg,
 };
 
+use crate::artwork::{PREFETCH_REACH, Prefetch};
 use crate::filters::FilterChange;
-use crate::menu::Menu;
+use crate::glass::{blurring, popover_surface};
+use crate::menu::{Menu, MenuItem};
 use crate::metrics::{snapped, text_width};
 use crate::pin::{Pin, Pinnable};
 use crate::popup::Popup;
 use crate::skeleton::Skeleton;
 use crate::theme::ActiveTheme as _;
+use crate::tooltip::{Perch, Tipped as _};
 use crate::{Filter, SortAxis};
 
 pub use layout::{ColumnSpec, Layout, Sort, Sorting, Width, rank};
@@ -109,6 +113,12 @@ pub trait TableSource: 'static {
         None
     }
 
+    /// Text shown over the whole row the moment the pointer reaches it, following the pointer
+    /// for as long as it stays.
+    fn tip(&self, _row: usize, _cx: &App) -> Option<SharedString> {
+        None
+    }
+
     fn group(&self, _field: Self::Field, _row: usize, _cx: &App) -> Option<SharedString> {
         None
     }
@@ -145,9 +155,10 @@ pub trait TableSource: 'static {
     }
 
     /// The skeleton rows to draw while the source has no rows yet, so the page keeps the
-    /// height it is about to have. `None` leaves the table empty while it waits.
-    fn pending(&self, _cx: &App) -> Option<Pending> {
-        None
+    /// height it is about to have. A loading source fills the viewport by default, and `None`
+    /// leaves the table empty while it waits.
+    fn pending(&self, cx: &App) -> Option<Pending> {
+        self.is_loading(cx).then_some(Pending::Screen)
     }
 }
 
@@ -173,6 +184,7 @@ pub struct TableDelegate<S: TableSource> {
     sort: Option<(S::Field, Sort)>,
     query: String,
     order: Vec<usize>,
+    locked: Option<&'static [&'static str]>,
 }
 
 impl<S: TableSource> TableDelegate<S> {
@@ -200,6 +212,7 @@ impl<S: TableSource> TableDelegate<S> {
             sort: None,
             query: String::new(),
             order: Vec::new(),
+            locked: None,
         };
         delegate.reorder(cx);
         delegate
@@ -236,6 +249,13 @@ impl<S: TableSource> TableDelegate<S> {
 
     pub fn source_mut(&mut self) -> &mut S {
         &mut self.source
+    }
+
+    /// Lets the listener hide and show columns from a right-click on the head. The `locked` keys
+    /// never appear in that menu. A change emits `TableEvent::LayoutChanged` for the owner to save.
+    pub fn with_column_menu(mut self, locked: &'static [&'static str]) -> Self {
+        self.locked = Some(locked);
+        self
     }
 
     pub fn with_sort(mut self, field: S::Field, direction: Sort, cx: &App) -> Self {
@@ -409,15 +429,30 @@ impl<S: TableSource> TableDelegate<S> {
         self.reorder(cx);
     }
 
-    pub fn toggles(&self) -> Vec<Toggle> {
+    /// The columns the listener can show or hide. A column the source has nothing for is left
+    /// out, since showing it would draw nothing.
+    pub fn toggles(&self, cx: &App) -> Vec<Toggle> {
         self.source
             .columns()
             .iter()
+            .filter(|spec| self.source.populated(spec.field, cx))
             .map(|spec| Toggle {
                 key: spec.key,
                 label: spec.label(),
                 visible: !self.layout.hides(spec.key),
             })
+            .collect()
+    }
+
+    /// The toggles the head's column menu offers, which is none unless the owner opted in
+    /// with `with_column_menu`.
+    fn choices(&self, cx: &App) -> Vec<Toggle> {
+        let Some(locked) = self.locked else {
+            return Vec::new();
+        };
+        self.toggles(cx)
+            .into_iter()
+            .filter(|toggle| !locked.contains(&toggle.key))
             .collect()
     }
 
@@ -438,12 +473,14 @@ impl<S: TableSource> TableDelegate<S> {
         );
     }
 
-    pub fn sortables(&self) -> Vec<SortAxis> {
+    /// The columns the rows can be sorted by. A column the source has nothing for is left out,
+    /// as it is from the table.
+    pub fn sortables(&self, cx: &App) -> Vec<SortAxis> {
         let active = self.sorting();
         self.source
             .columns()
             .iter()
-            .filter(|spec| spec.sortable)
+            .filter(|spec| spec.sortable && self.source.populated(spec.field, cx))
             .map(|spec| SortAxis {
                 key: spec.key,
                 label: spec.label(),
@@ -590,6 +627,7 @@ pub struct TableState<S: TableSource> {
     context_menu: Option<(Vec<usize>, Point<Pixels>)>,
     moving: Option<(usize, usize)>,
     sizing: Option<Sizing>,
+    column_menu: Option<Point<Pixels>>,
 }
 
 impl<S: TableSource> EventEmitter<TableEvent> for TableState<S> {}
@@ -611,6 +649,7 @@ impl<S: TableSource> TableState<S> {
             context_menu: None,
             moving: None,
             sizing: None,
+            column_menu: None,
         }
     }
 
@@ -880,6 +919,35 @@ impl<S: TableSource> TableState<S> {
         cx.notify();
     }
 
+    fn toggle_column(&mut self, key: &str, cx: &mut Context<Self>) {
+        let mut layout = self.delegate.layout.clone();
+        layout.toggle(key);
+        self.delegate.set_layout(layout, cx);
+        cx.emit(TableEvent::LayoutChanged);
+        cx.notify();
+    }
+
+    fn column_menu(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> Popup {
+        let items: Vec<MenuItem> = self
+            .delegate
+            .choices(cx)
+            .into_iter()
+            .map(|toggle| {
+                let key = toggle.key;
+                MenuItem::new(key, toggle.label)
+                    .selected(toggle.visible)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_column(key, cx)))
+            })
+            .collect();
+
+        Popup::new(at, Menu::new("table-columns").items(items))
+            .sticky()
+            .on_close(cx.listener(|this, _, _, cx| {
+                this.column_menu = None;
+                cx.notify();
+            }))
+    }
+
     fn finish_column_drag(&mut self, cx: &mut Context<Self>) {
         self.sizing = None;
         let Some((from, to)) = self.moving.take() else {
@@ -945,12 +1013,29 @@ impl<S: TableSource> TableState<S> {
             .flex()
             .flex_none()
             .h(head)
-            .bg(theme.table_head)
+            .when_else(
+                blurring(cx),
+                |this| popover_surface(this, cx),
+                |this| this.bg(theme.table_head),
+            )
             .rounded_tl(top.top_left)
             .rounded_tr(top.top_right)
             .border_b_1()
             .border_color(theme.table_row_border)
             .text_color(theme.table_head_foreground)
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.delegate.choices(cx).is_empty() {
+                        return;
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.context_menu = None;
+                    this.column_menu = Some(event.position);
+                    cx.notify();
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_column_drag(cx)),
@@ -964,6 +1049,8 @@ impl<S: TableSource> TableState<S> {
                     let dragged = self.moving.is_some_and(|(from, _)| from == ix);
                     div()
                         .id(("head", ix))
+                        .role(gpui::accesskit::Role::ColumnHeader)
+                        .aria_label(header.clone())
                         .relative()
                         .flex()
                         .flex_none()
@@ -1049,7 +1136,7 @@ impl<S: TableSource> TableState<S> {
         let bottom = self.corners.bottom_left.max(self.corners.bottom_right);
         let marked = &self.delegate.marked;
 
-        (first..last)
+        let mut rows: Vec<AnyElement> = (first..last)
             .map(|display| {
                 let row = self.delegate.row(display);
                 let tail = display + 1 == count;
@@ -1072,6 +1159,11 @@ impl<S: TableSource> TableState<S> {
 
                 div()
                     .id(("row", display))
+                    .role(gpui::accesskit::Role::Row)
+                    .aria_selected(selected)
+                    .aria_row_index(display)
+                    .aria_position_in_set(display + 1)
+                    .aria_size_of_set(count)
                     .group(ROW_GROUP)
                     .absolute()
                     .top(head + row_height * display as f32)
@@ -1093,6 +1185,9 @@ impl<S: TableSource> TableState<S> {
                         this.hover(move |style| style.bg(theme.table_hover))
                     })
                     .when_some(self.delegate.source.pin(row, cx), Pinnable::pin)
+                    .when_some(self.delegate.source.tip(row, cx), |this, text| {
+                        this.tip_label(text, Perch::Follow)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1126,6 +1221,7 @@ impl<S: TableSource> TableState<S> {
                                 window.focus(&this.focus.clone(), cx);
                                 window.prevent_default();
                                 cx.stop_propagation();
+                                this.column_menu = None;
                                 this.context_menu = Some((rows, event.position));
                                 cx.notify();
                             }
@@ -1134,7 +1230,43 @@ impl<S: TableSource> TableState<S> {
                     .children(cells)
                     .into_any_element()
             })
-            .collect()
+            .collect();
+        rows.push(
+            self.upcoming(first..last, row_height, cx)
+                .into_any_element(),
+        );
+        rows
+    }
+
+    /// The thumbnail cells of the rows within `PREFETCH_REACH` of the drawn ones, laid out
+    /// unseen so their covers are loading before they scroll in.
+    fn upcoming(&self, drawn: Range<usize>, row_height: Pixels, cx: &mut App) -> Prefetch {
+        let count = self.delegate.order.len();
+        let reach = (self.viewport.height * PREFETCH_REACH / row_height)
+            .ceil()
+            .max(0.) as usize;
+        let before = drawn.start.saturating_sub(reach)..drawn.start;
+        let after = drawn.end..(drawn.end + reach).min(count);
+
+        let mut cells = Vec::new();
+        for display in before.chain(after) {
+            let row = self.delegate.row(display);
+            for (ix, column) in self.delegate.columns.iter().enumerate() {
+                if !matches!(column.spec.width, Width::Thumb) {
+                    continue;
+                }
+                let cell = Cell {
+                    field: column.spec.field,
+                    width: self.delegate.inner_width(ix),
+                    height: row_height,
+                    align: column.spec.align,
+                    display,
+                    row,
+                };
+                cells.push(self.delegate.source.cell(cell, cx));
+            }
+        }
+        Prefetch::new(cells)
     }
 }
 
@@ -1216,11 +1348,18 @@ impl<S: TableSource> Render for TableState<S> {
         let height = self.height(head, row, self.delegate.row_count().max(placeholders));
         let pinned = snapped(self.viewport.top.clamp(Pixels::ZERO, height - head), window);
         let top = unpinned(self.corners, pinned);
-        // Nothing passes behind the head, so it needs nothing behind it either: on a
-        // see-through window it is the page plus its own tint, the same glass as the
-        // rest. An opaque window keeps the page painted under it, which is what the
+        // With Blur UI on the rows pass behind the head and it frosts them in the material of a
+        // context menu. Without it nothing passes behind the head, so it needs nothing behind it
+        // either: on a see-through window it is the page plus its own tint, the same glass as
+        // the rest. An opaque window keeps the page painted under it, which is what the
         // head's own alpha has always been mixed against.
-        let backdrop = (!cx.theme().transparent).then(|| cx.theme().background);
+        let frosted = blurring(cx);
+        let backdrop = (!frosted && !cx.theme().transparent).then(|| cx.theme().background);
+        let masked = match frosted {
+            true => pinned,
+            false => pinned + head,
+        };
+        let column_menu = self.column_menu.map(|at| self.column_menu(at, cx));
         let context_menu = self.context_menu.clone().and_then(|(rows, position)| {
             let visible = self.delegate.visible();
             self.delegate
@@ -1265,7 +1404,7 @@ impl<S: TableSource> Render for TableState<S> {
             .child(
                 div()
                     .absolute()
-                    .top(pinned + head)
+                    .top(masked)
                     .left_0()
                     .right_0()
                     .bottom_0()
@@ -1273,7 +1412,7 @@ impl<S: TableSource> Render for TableState<S> {
                     .child(
                         div()
                             .absolute()
-                            .top(-(pinned + head))
+                            .top(-masked)
                             .left_0()
                             .right_0()
                             .h(height)
@@ -1296,6 +1435,7 @@ impl<S: TableSource> Render for TableState<S> {
                     .child(self.header(head, top, cx)),
             )
             .when_some(context_menu, |this, menu| this.child(menu))
+            .when_some(column_menu, |this, menu| this.child(menu))
     }
 }
 
@@ -1406,7 +1546,7 @@ impl<S: TableSource> Listing for Entity<TableState<S>> {
     }
 
     fn sortables(&self, cx: &App) -> Vec<SortAxis> {
-        self.read(cx).delegate().sortables()
+        self.read(cx).delegate().sortables(cx)
     }
 
     fn cycle_sort(&self, column: &str, cx: &mut App) {
@@ -1419,7 +1559,7 @@ impl<S: TableSource> Listing for Entity<TableState<S>> {
     }
 
     fn toggles(&self, cx: &App) -> Vec<Toggle> {
-        self.read(cx).delegate().toggles()
+        self.read(cx).delegate().toggles(cx)
     }
 
     fn row_count(&self, cx: &App) -> usize {

@@ -9,7 +9,7 @@ use librespot_core::{Session, error::ErrorKind, spclient::CLIENT_TOKEN};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use super::{auth, search};
+use super::{auth, pace, search};
 use crate::lyrics::{catalog, lrc};
 use crate::{
     Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice, escape,
@@ -204,7 +204,7 @@ pub async fn lyrics(session: &Session, track_id: &str) -> Result<Option<Lyrics>>
         .header(CLIENT_TOKEN, client_token)
         .body(Bytes::new())
         .context("cannot build the Spotify lyrics request")?;
-    let body = match session.http_client().request_body(request).await {
+    let body = match pace::send(session, request).await {
         Ok(body) => body,
         Err(error) if error.kind == ErrorKind::NotFound => return Ok(None),
         Err(error) => {

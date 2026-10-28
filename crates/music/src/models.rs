@@ -40,9 +40,11 @@ impl Contributor {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ArtistRef {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
 
@@ -87,6 +89,8 @@ pub struct Playlist {
     pub blend: bool,
     pub public: bool,
     pub cover: Option<String>,
+    /// How many tracks the playlist holds. Zero also stands for a count the provider does not
+    /// report, as for a Tidal mix, so a screen leaves it out rather than showing it.
     pub track_count: u32,
     pub modified_at: Option<i64>,
 }
@@ -300,6 +304,7 @@ impl ArtistCatalogue {
 pub enum Lyrics {
     Plain {
         text: String,
+        /// One line for each line of `text`, blank where that line needs no romanization.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         romanized: Option<RomanizedText>,
     },

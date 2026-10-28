@@ -1,7 +1,10 @@
+use std::f32::consts::TAU;
+
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Div, ElementId, Hsla, Interactivity, MouseButton, Pixels, SharedString,
-    Stateful, StyleRefinement, Window, div, px, svg,
+    AnyElement, App, ClickEvent, Div, ElementId, Hsla, Interactivity, MouseButton, Pixels,
+    SharedString, Stateful, StyleRefinement, Transformation, Window, div, px, radians, relative,
+    svg,
 };
 
 use crate::glass::{blurring, frost};
@@ -33,14 +36,19 @@ pub struct Button {
     base: Stateful<Div>,
     label: Option<SharedString>,
     icon: Option<SharedString>,
+    /// A small element drawn after the icon and before the label, as a picker's curve sketch.
+    leading: Option<AnyElement>,
+    detail: Option<SharedString>,
     trailing: Option<SharedString>,
     variant: Variant,
     small: bool,
     disabled: bool,
     selected: bool,
+    indicator: bool,
     backgroundless: bool,
     hoverless: bool,
     frosted: bool,
+    turn: f32,
     hovered: Option<StyleRefinement>,
     fill: Option<(Hsla, Hsla)>,
     pressed: Option<StyleRefinement>,
@@ -56,14 +64,18 @@ impl Button {
             base: div().id(id),
             label: None,
             icon: None,
+            leading: None,
+            detail: None,
             trailing: None,
             variant: Variant::Ghost,
             small: false,
             disabled: false,
             selected: false,
+            indicator: false,
             backgroundless: false,
             hoverless: false,
             frosted: false,
+            turn: 0.,
             hovered: None,
             fill: None,
             pressed: None,
@@ -80,6 +92,18 @@ impl Button {
 
     pub fn icon(mut self, path: impl Into<SharedString>) -> Self {
         self.icon = Some(path.into());
+        self
+    }
+
+    pub fn leading(mut self, leading: impl IntoElement) -> Self {
+        self.leading = Some(leading.into_any_element());
+        self
+    }
+
+    /// A current value shown muted after the label and before the trailing icon, the way a row
+    /// that opens a page of its own says what is chosen there.
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
         self
     }
 
@@ -145,6 +169,12 @@ impl Button {
         self
     }
 
+    /// Paints an active-state dot below the icon without changing the button's layout or hit area.
+    pub fn indicator(mut self, indicator: bool) -> Self {
+        self.indicator = indicator;
+        self
+    }
+
     pub fn backgroundless(mut self) -> Self {
         self.backgroundless = true;
         self
@@ -161,6 +191,12 @@ impl Button {
     /// nothing.
     pub fn frosted(mut self) -> Self {
         self.frosted = true;
+        self
+    }
+
+    /// Rotates the icon by `turn` of a full turn, for an owner that animates it with `Spin`.
+    pub fn turned(mut self, turn: f32) -> Self {
+        self.turn = turn;
         self
     }
 
@@ -221,14 +257,18 @@ impl RenderOnce for Button {
             mut base,
             label,
             icon,
+            leading,
+            detail,
             trailing,
             variant,
             small,
             disabled,
             selected,
+            indicator,
             backgroundless,
             hoverless,
             frosted,
+            turn,
             hovered,
             fill,
             pressed,
@@ -324,8 +364,24 @@ impl RenderOnce for Button {
         };
         let pressed = state_style(active, pressed, frosting);
         let overrides = std::mem::take(base.style());
+        // A node reaches the tree only with a role, and an icon-only button has
+        // no label of its own, so its tooltip key doubles as the accessible
+        // name the same way the hover text does.
+        // A nameless button still takes a role, so it lands in the tree with
+        // nothing to announce. Fail loudly in dev instead of going silent.
+        debug_assert!(
+            label.is_some() || tooltip.is_some(),
+            "button without label or tooltip is invisible to screen readers"
+        );
+        let accessible = label
+            .clone()
+            .or_else(|| tooltip.as_ref().map(|(key, _)| i18n::lookup(key, None)));
 
         let mut button = base
+            .role(gpui::accesskit::Role::Button)
+            .when_some(accessible, |this, name| this.aria_label(name))
+            .when_some(detail.clone(), |this, detail| this.aria_description(detail))
+            .when(selected, |this| this.aria_selected(true))
             .flex()
             .flex_none()
             .items_center()
@@ -355,16 +411,29 @@ impl RenderOnce for Button {
                         .path(icons::path(path))
                         .size(px(16.))
                         .flex_none()
-                        .text_color(foreground),
+                        .text_color(foreground)
+                        .with_transformation(Transformation::rotate(radians(turn * TAU))),
                 )
             })
+            .children(leading)
             .when_some(label, |this, label| {
                 this.child(
                     div()
                         .min_w_0()
                         .truncate()
-                        .when(trailing.is_some(), |this| this.flex_1())
+                        .when(trailing.is_some() || detail.is_some(), |this| this.flex_1())
                         .child(label),
+                )
+            })
+            .when_some(detail, |this, detail| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .max_w(relative(0.5))
+                        .truncate()
+                        .text_size(theme.text(Text::Label))
+                        .text_color(theme.muted_foreground)
+                        .child(detail),
                 )
             })
             .when_some(trailing, |this, path| {
@@ -374,6 +443,19 @@ impl RenderOnce for Button {
                         .size(px(16.))
                         .flex_none()
                         .text_color(foreground),
+                )
+            })
+            .when(indicator, |this| {
+                let diameter = theme.metrics.pad * 0.375;
+                this.relative().child(
+                    div()
+                        .absolute()
+                        .left(relative(0.5))
+                        .ml(-diameter / 2.)
+                        .bottom(theme.metrics.pad * 0.125)
+                        .size(diameter)
+                        .rounded_full()
+                        .bg(foreground),
                 )
             })
             .when(interactive, |this| {

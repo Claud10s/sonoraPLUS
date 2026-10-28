@@ -23,7 +23,8 @@ por sí sola que se puedan obtener letras; deben pasar ambas etapas.
 ## Publicación de Windows
 
 La versión de sonoraPLUS tiene numeración propia a partir de 0.43.1, basada en Sonora
-0.43.0. Los tags nuevos usan `sonora-plus-X.Y.Z`; los tags históricos con fecha se conservan.
+0.43.0. La actualizaci�n 0.45.0 integra `sonorahq/sonora` main hasta `505124bc`,
+conservando las funciones propias de letras y respaldos. Los tags nuevos usan `sonora-plus-X.Y.Z`; los tags históricos con fecha se conservan.
 El actualizador solo consulta `Claud10s/sonoraPLUS` y compara tags numerados de esta variante.
 El EXE portátil abre la página de la publicación para descargar la siguiente versión.
 No reemplaza automáticamente el ejecutable en uso ni instala el Sonora original.

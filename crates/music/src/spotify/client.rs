@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use crate::connect::Connect;
 use crate::{MediaKind, MusicApi, escape};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
@@ -20,11 +22,13 @@ const MADE_FOR_YOU: &str = "0JQ5DAt0tbjZptfcdMSKl3";
 
 pub struct LibrespotClient {
     session: Session,
+    connect: Arc<Connect>,
 }
 
 impl LibrespotClient {
     pub fn new(session: Session) -> Self {
-        Self { session }
+        let connect = Arc::new(crate::spotify::connect::open(session.clone()));
+        Self { session, connect }
     }
 
     pub fn session(&self) -> &Session {
@@ -36,6 +40,10 @@ impl LibrespotClient {
 impl MusicApi for LibrespotClient {
     fn alive(&self) -> bool {
         !self.session.is_invalid()
+    }
+
+    fn connect(&self) -> Option<Arc<Connect>> {
+        Some(self.connect.clone())
     }
 
     fn share_url(&self, kind: MediaKind, id: &str) -> Option<String> {

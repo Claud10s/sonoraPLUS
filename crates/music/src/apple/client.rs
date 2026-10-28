@@ -254,7 +254,7 @@ impl AppleClient {
             .build()
             .context("cannot build the apple http client")?;
         let bearer = auth::bearer(&http).await?;
-        let client = Self {
+        let mut client = Self {
             http,
             user_token: user_token.into(),
             bearer: bearer.into(),
@@ -263,7 +263,16 @@ impl AppleClient {
             listings: Arc::default(),
             pinned: Arc::default(),
         };
-        let body = client.get("/me/storefront", &[]).await?;
+        // A kept bearer token Apple has stopped taking is read off the page again, once.
+        let body = match client.get("/me/storefront", &[]).await {
+            Err(error) if format!("{error:#}").contains("answered 401") => {
+                log::info!("apple: the bearer token was turned down, reading a new one");
+                auth::forget_bearer();
+                client.bearer = auth::bearer(&client.http).await?.into();
+                client.get("/me/storefront", &[]).await?
+            }
+            answered => answered?,
+        };
         let answered: wire::Answer = wire::answer(&body);
         let storefront = answered
             .data
@@ -471,6 +480,29 @@ impl AppleClient {
                 Some("library-albums") => wire::library_album(row).map(GenreItem::Album),
                 Some("playlists") | Some("library-playlists") => {
                     wire::playlist(row).map(GenreItem::Playlist)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// A bounded shelf in Apple's addition order. Albums without a playable catalog copy
+    /// are omitted, as they are in the rest of the library.
+    async fn recently_added(&self) -> Result<Vec<GenreItem>> {
+        let body = self
+            .get(
+                "/me/library/recently-added",
+                &[("limit", "10"), ("include", "catalog"), ALBUM_ARTISTS],
+            )
+            .await?;
+        let answered: wire::Answer = wire::answer(&body);
+        Ok(answered
+            .data
+            .iter()
+            .filter_map(|row| match row.kind.as_str() {
+                Some("library-albums") => wire::library_album(row).map(GenreItem::Album),
+                Some("library-playlists") => {
+                    wire::library_playlist(row, OWNER).map(GenreItem::Playlist)
                 }
                 _ => None,
             })
@@ -1743,7 +1775,8 @@ impl MusicApi for AppleClient {
     }
 
     /// Removing takes the playlist's own row id rather than the catalog id, so the playlist is
-    /// read first to find which row carries this track.
+    /// read first to find which row carries this track. A row matches on its reporting id too,
+    /// which is the id a song Apple delivered again is listed under.
     async fn remove_track_from_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
         let limit = PAGE.to_string();
         let mut row = None;
@@ -1765,8 +1798,10 @@ impl MusicApi for AppleClient {
                     row.attributes
                         .as_ref()
                         .and_then(|attributes| attributes.play_params.as_ref())
-                        .and_then(|params| params.catalog_id.as_str())
-                        == Some(track_id)
+                        .is_some_and(|params| {
+                            params.catalog_id.as_str() == Some(track_id)
+                                || params.reporting_id.as_str() == Some(track_id)
+                        })
                 })
                 .and_then(|row| row.id.as_str().map(str::to_owned));
             if row.is_some() || outline.data.is_empty() || !outline.next.is_present() {
@@ -1827,10 +1862,22 @@ impl MusicApi for AppleClient {
         }
         // Apple's own recently played group is a cached ranking that lags real plays, so the live
         // list leads Quick picks and the group only stands in when that list cannot be read.
-        let (containers, songs) = futures::join!(
+        let (containers, songs, added) = futures::join!(
             self.recent_items(),
-            <Self as MusicApi>::recently_played(self)
+            <Self as MusicApi>::recently_played(self),
+            self.recently_added()
         );
+        match added {
+            Ok(items) if !items.is_empty() => sections.insert(
+                0,
+                GenreSection {
+                    title: "home-recently-added".to_owned(),
+                    items,
+                },
+            ),
+            Ok(_) => {}
+            Err(error) => log::warn!("apple: cannot load recently added: {error:#}"),
+        }
         let containers = match containers {
             Ok(live) if !live.is_empty() => live,
             Ok(_) => recents,
