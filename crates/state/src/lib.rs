@@ -1,5 +1,6 @@
 mod artist;
 mod catalog;
+mod control;
 mod cover;
 mod detail;
 mod devices;
@@ -12,6 +13,7 @@ mod history;
 mod home;
 mod library;
 mod links;
+mod listening;
 mod logging;
 mod lyric_book;
 mod lyrics;
@@ -44,19 +46,24 @@ mod wake;
 mod window_shape;
 
 pub use artist::{ArtistDetail, ArtistDetailEvent};
+pub use control::Control;
 pub use cover::Cover;
 pub use detail::{Collection, Detail, Header};
 pub use devices::Devices;
-pub use downloads::{Downloads, DownloadsChanged, Progress, downloaded};
+pub use downloads::{
+    Active, Downloads, DownloadsChanged, Pending, Progress, Remaining, Subject, downloaded,
+};
 pub use drm::{CdmState, Drm};
 pub use equalizer::{DeviceRule, Equalizer, RuleDevice, Sound};
 pub use genre::{GenreDetails, Genres};
 pub use history::{History, HistoryState};
 pub use home::Home;
 pub use library::{
-    Addition, Library, LibraryEvent, LibraryPart, LibraryState, Problem, Ready, Shelf,
+    Addition, CoverEdit, Leaving, Library, LibraryEvent, LibraryPart, LibraryState, Problem, Ready,
+    Shelf, cover_problem,
 };
 pub use links::{Links, Opened};
+pub use listening::{CODE_LENGTH as SESSION_CODE_LENGTH, Listening, Member as RoomMember, Room};
 pub use logging::log_file;
 pub use lyric_book::{
     BookData, BookTrack, LyricBook, PERSONAL_LYRICS, Revision, parse_text as parse_lyric_text,
@@ -178,6 +185,16 @@ pub(crate) async fn join<T>(handle: JoinHandle<Result<T>>) -> Result<T> {
     handle.await?
 }
 
+/// Hands the free pages of the malloc heap back to the kernel after a burst of short-lived
+/// allocations. The app runs on one malloc arena, which otherwise keeps what a burst freed resident.
+/// It locks the heap while it walks it, so call it off the main thread and only once a burst is over.
+pub(crate) fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Flattens a failed call's reason and tells `Network` about it, so one screen's failure puts
 /// the whole app offline rather than only its own page.
 pub(crate) fn blamed(error: &anyhow::Error, cx: &mut gpui::App) -> String {
@@ -206,6 +223,7 @@ pub(crate) fn settled<T>(result: Result<T>, cx: &mut gpui::App) -> std::result::
 
 pub struct Sonora {
     pub session: Entity<Session>,
+    pub control: Entity<Control>,
     pub cover: Entity<Cover>,
     pub devices: Entity<Devices>,
     pub downloads: Entity<Downloads>,
@@ -213,6 +231,7 @@ pub struct Sonora {
     pub equalizer: Entity<Equalizer>,
     pub library: Entity<Library>,
     pub links: Entity<Links>,
+    pub listening: Entity<Listening>,
     pub history: Entity<History>,
     pub lyrics: Entity<Lyrics>,
     pub lyric_book: Entity<LyricBook>,
@@ -379,7 +398,18 @@ pub fn init(
             cx,
         )
     });
+    let listening = cx.new(|cx| {
+        Listening::new(
+            playback.clone(),
+            queue.clone(),
+            session.clone(),
+            settings.clone(),
+            io.clone(),
+            cx,
+        )
+    });
     let links = cx.new(|cx| Links::new(session.clone(), devices.clone(), settings.clone(), cx));
+    let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));
     discord::attach(
         playback.clone(),
         settings.clone(),
@@ -392,6 +422,7 @@ pub fn init(
 
     cx.set_global(Sonora {
         session,
+        control,
         cover,
         devices,
         downloads,
@@ -399,6 +430,7 @@ pub fn init(
         equalizer,
         library,
         links,
+        listening,
         history,
         lyrics,
         lyric_book,

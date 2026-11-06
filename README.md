@@ -1,7 +1,7 @@
 ## sonoraPLUS para Windows
 
 sonoraPLUS: variante con letras flotantes, biblioteca local, monitor y respaldos.
-El código de esta rama está actualizado a Sonora 0.45.0 (`main`, `505124bc`).
+El código de esta rama está actualizado a Sonora 0.47.0 (`main`, `7137a5b4c`).
 Los enlaces siguientes corresponden a la última versión publicada; esta integración
 todavía no incluye un nuevo ejecutable publicado.
 
@@ -40,7 +40,7 @@ Consulta la [guía de letras](docs/lyrics-library.md) y la
 [![Discord](https://img.shields.io/badge/Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/a8N8Tx23rV)
 [![Matrix](https://img.shields.io/badge/Matrix-000000?style=for-the-badge&logo=matrix&logoColor=white)](https://matrix.to/#/#sonora:nolight.dev)
 
-### A native music streaming client, built with Rust and GPUI
+### A native, familiar music streaming client
 
 Stream from your favorite services and play local files — all in one **native** app.
 </div>
@@ -49,15 +49,15 @@ Stream from your favorite services and play local files — all in one **native*
     <table>
       <tr>
         <td colspan="2">
-          <img width="1613" height="981" alt="image" src="https://github.com/user-attachments/assets/7952a912-7fbc-4186-b467-a08dd7e71e22" />
+          <img width="1556" height="967" alt="image" src="https://github.com/user-attachments/assets/c797cb19-9631-45b0-91b6-695f28f4143d" />
         </td>
       </tr>
       <tr>
         <td width="50%">
-          <img width="1623" height="987" alt="image" src="https://github.com/user-attachments/assets/580bf9d6-db85-4fde-b599-82ba2a28cc51" />
+          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/b556bcd0-2823-485f-83f3-41e1099fdc45" />
         </td>
         <td width="50%">
-          <img width="1623" height="987" alt="image" src="https://github.com/user-attachments/assets/64fcd709-5917-432c-a418-2e07527343d2" />
+          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/f27400ab-9264-4d82-9a70-e0a60e0c3a5f" />
         </td>
       </tr>
     </table>
@@ -76,16 +76,6 @@ Stream from your favorite services and play local files — all in one **native*
 > Sonora is not designed to circumvent subscriptions or other restrictions put in place by music streaming platforms. If the service demands that you have a valid subscription in order to play back their tracks, so will Sonora.
 >
 > Features aimed at ripping, downloading, distributing, or gaining access to protected streaming content are out of scope for the project.
-
-## Features
-
-- **Apple Music, Spotify, YouTube Music, Deezer, Tidal, Subsonic/Navidrome** and local playback
-- Gapless playback, audio normalization, shuffle, sleep timer
-- Synced/karaoke lyrics, background vocals, and romanization
-- Scrobbling with LastFM, ListenBrainz, LibreFM, and Maloja
-- Themes, fonts, icons, transparency, blur, and window styling
-- Discord Rich Presence, native file opening
-- macOS, Windows, Linux, and (probably) FreeBSD support
 
 ## Installation
 
@@ -115,19 +105,13 @@ Install from the AUR with your AUR helper of choice:
 yay -S sonora-bin
 ```
 
-`sonora-bin` installs the prebuilt release binary. `sonora` builds the same version from source
-instead, which takes a while on a Rust and GPUI tree but links against your own system libraries:
+Or:
 
 ```sh
 yay -S sonora
 ```
 
-Either `pipewire-alsa` or `pulseaudio-alsa` is required, matching your sound server. Sonora
-warns you at startup when the one your sound server needs is missing.
-
 #### Flatpak
-
-Add the Sonora repository (updates with `flatpak update`):
 
 ```sh
 flatpak install --user https://sonorahq.github.io/sonora/sonora.flatpakref
@@ -135,8 +119,7 @@ flatpak install --user https://sonorahq.github.io/sonora/sonora.flatpakref
 
 #### AppImage
 
-Download the `x86_64` AppImage from the
-[latest release](https://github.com/sonorahq/sonora/releases/latest), make it executable and run
+Download from the [latest release](https://github.com/sonorahq/sonora/releases/latest), make it executable and run
 it:
 
 ```sh
@@ -145,6 +128,8 @@ chmod +x sonora-*.AppImage
 ```
 
 ### Nix
+
+Add either of those inputs:
 
 ```nix
 inputs.sonora.url = "github:sonorahq/sonora";
@@ -157,25 +142,9 @@ inputs.sonora.packages.${system}.sonora-bin  (prebuilt, x86_64-linux, aarch64-li
 inputs.sonora.packages.${system}.sonora-src  (always built from source)
 ```
 
-The prebuilt package downloads the latest tagged release. `sonora-src` compiles whatever
-revision of the flake you point it at, so pin the input to a tag such as
-`github:sonorahq/sonora/v0.43.0` to build a release. Building from source on macOS needs Xcode
-added to the Nix store, because the shaders compile with Apple's Metal compiler.
+Building from source on macOS needs Xcode added to the Nix store, because the shaders compile with Apple's Metal compiler.
 
-You can set configuration options via the included Home Manager module under `programs.sonora`:
-
-```nix
-{
-  imports = [ inputs.sonora.homeManagerModules.default ];
-  programs.sonora = {
-    enable = true;
-    settings = {
-      provider = "youtube";
-      appearance.theme = "dark";
-    };
-  };
-}
-```
+Configuration with Home Manager is provided by the module under `programs.sonora`.
 
 ### Windows
 
@@ -199,31 +168,10 @@ yay -S sonora-nightly-bin
 nix run github:sonorahq/sonora/nightly
 ```
 
-Either `pipewire-alsa` or `pulseaudio-alsa` is required.
-
 ## Community
 
 Feel free to join our [Discord](https://discord.gg/a8N8Tx23rV) server and [Matrix](https://matrix.to/#/#sonora:nolight.dev) space.
 Discord is the primary one, but we do have a Matrix bridge.
-
-## AI policy
-
-We have nothing against the usage of LLMs in the project — in fact, we use them ourselves.
-We believe that AI can speed up development in a lot of meaningful ways and be a useful
-tool for learning new concepts. We have also found it particularly helpful for
-contributing to substantial codebases such as GPUI and librespot, where it has helped
-us quickly locate the relevant parts of the code.
-
-**However**, using AI cannot act as an excuse for failing to
-understand, review, and test the changes proposed. Furthermore, we expect communication
-with a real person, not a computer. This includes but is not limited to PR/issue text
-generation, comments in discussions, etc. A short summary of minor changes can be
-generated and does not need to be disclosed explicitly, but the reasoning and motivation
-behind a change must come from the contributor and reflect their own understanding.
-
-Note that PRs that fail to adhere to these requirements may be rejected without further notice.
-
-AI-assisted proofreading and translation of human-written text are permitted.
 
 ## Translations
 
@@ -231,21 +179,21 @@ AI-assisted proofreading and translation of human-written text are permitted.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1114/1114 | 100% |
-| Deutsch (`de`) | 1114/1114 | 100% |
-| Español (`es`) | 1114/1114 | 100% |
-| Français (`fr`) | 1114/1114 | 100% |
-| Italiano (`it`) | 1114/1114 | 100% |
-| Bahasa Indonesia (`id`) | 1114/1114 | 100% |
-| 日本語 (`ja`) | 1114/1114 | 100% |
-| Русский (`ru`) | 1114/1114 | 100% |
-| Українська (`uk`) | 1114/1114 | 100% |
-| Polski (`pl`) | 1114/1114 | 100% |
-| Čeština (`cs`) | 1114/1114 | 100% |
-| Português (Brasil) (`pt-BR`) | 1114/1114 | 100% |
-| 简体中文 (`zh-CN`) | 1114/1114 | 100% |
-| Türkçe (`tr`) | 1114/1114 | 100% |
-| Shqip (`sq`) | 1114/1114 | 100% |
+| English (`en-US`) | 1322/1322 | 100% |
+| Deutsch (`de`) | 1103/1322 | 83% |
+| Español (`es`) | 1209/1322 | 91% |
+| Français (`fr`) | 1104/1322 | 84% |
+| Italiano (`it`) | 1103/1322 | 83% |
+| Bahasa Indonesia (`id`) | 1103/1322 | 83% |
+| 日本語 (`ja`) | 1103/1322 | 83% |
+| Русский (`ru`) | 1149/1322 | 87% |
+| Українська (`uk`) | 1105/1322 | 84% |
+| Polski (`pl`) | 1105/1322 | 84% |
+| Čeština (`cs`) | 1103/1322 | 83% |
+| Português (Brasil) (`pt-BR`) | 1103/1322 | 83% |
+| 简体中文 (`zh-CN`) | 1103/1322 | 83% |
+| Türkçe (`tr`) | 1103/1322 | 83% |
+| Shqip (`sq`) | 1103/1322 | 83% |
 
 <!-- i18n:end -->
 

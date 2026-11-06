@@ -3,13 +3,14 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.45.0"
+version = "0.47.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/Claud10s/sonoraPLUS"
 
 [workspace.dependencies]
 embed = { path = "crates/embed" }
+cli = { path = "crates/cli" }
 i18n = { path = "crates/i18n" }
 icons = { path = "crates/icons" }
 music = { path = "crates/music" }
@@ -32,6 +33,7 @@ bytes = "1"
 cbc = "0.1"
 cc = "1"
 clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "derive"] }
+clap_complete = "4.5"
 flate2 = "1"
 cpal = "0.18"
 dirs = "6.0"
@@ -42,8 +44,8 @@ fastrand = "2.5"
 futures = "0.3"
 gethostname = "1.1"
 fluent-bundle = "0.16"
-gpui = { git = "https://github.com/sonorahq/gpui", rev = "5fc4ef6cd82dc1e5bfe8cb756d81a1cb3c6ca8ef" }
-gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "5fc4ef6cd82dc1e5bfe8cb756d81a1cb3c6ca8ef", features = [
+gpui = { git = "https://github.com/sonorahq/gpui", rev = "871a4501b7e54631e686be94e83eff61996f226a" }
+gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "871a4501b7e54631e686be94e83eff61996f226a", features = [
   "font-kit",
   "wayland",
   "x11",
@@ -96,6 +98,7 @@ open = "5.4"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-audio = "0.3"
 objc2-web-kit = { version = "0.3", default-features = false, features = [
   "std",
   "block2",
@@ -145,7 +148,7 @@ raw-window-handle = "0.6"
 resvg = { version = "0.46", default-features = false }
 ring = "0.17"
 roxmltree = "0.21"
-rodio = { version = "0.22", default-features = false, features = ["playback"] }
+rodio = { version = "0.22", default-features = false, features = ["playback", "experimental"] }
 rtrb = "0.3"
 rusqlite = { version = "0.32" }
 # Pinned exactly: a young crate, and the decoder every HE-AAC stream goes through.
@@ -165,7 +168,7 @@ tray-icon = { version = "0.24", default-features = false }
 unic-langid = { version = "0.9", features = ["macros"] }
 unicode-bidi = "0.3"
 unicode-segmentation = "1.12"
-ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "a8fb6f5" }
+ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "937abca" }
 
 librespot-core = { version = "0.8.0", default-features = false, features = [
   "rustls-tls-native-roots",
@@ -188,6 +191,10 @@ tokio = { version = "1.53", features = [
   "macros",
   "sync",
   "time",
+] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = [
+  "connect",
+  "rustls-tls-native-roots",
 ] }
 time = { version = "0.3.55", features = ["parsing"] }
 
