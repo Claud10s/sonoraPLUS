@@ -28,17 +28,29 @@ pub(crate) fn lyrics_sources(
                 .map(|r| r.source.clone())
         })
         .unwrap_or_default();
+    let credit = state.current().and_then(|hit| {
+        lyrics::credit(match hit.source == state::PERSONAL_LYRICS {
+            true => &personal_source,
+            false => hit.source,
+        })
+    });
     let personal_source = match personal_source.as_str() {
         "import" => t!("book-imported-source"),
         "editor" => t!("book-edited-source"),
-        _ => personal_source.into(),
+        _ => lyrics::credit(&personal_source)
+            .map_or(personal_source.as_str(), |credit| credit.name)
+            .to_owned()
+            .into(),
     };
     let label = state.current().map_or_else(
         || t!("lyrics-select-source"),
         |hit| match hit.source {
             lyrics::LOCAL => t!("lyrics-source-local"),
             state::PERSONAL_LYRICS => t!("book-personal-source", source = &personal_source),
-            _ => t!("lyrics-source", source = hit.source),
+            _ => t!(
+                "lyrics-source",
+                source = lyrics::credit(hit.source).map_or(hit.source, |credit| credit.name)
+            ),
         },
     );
     let following = state.following().map(str::to_owned);
@@ -59,6 +71,13 @@ pub(crate) fn lyrics_sources(
                 cx.dispatch_action(&input::OpenLyricsMonitor);
             }),
         )
+        .when_some(credit, |picker, credit| {
+            picker.item(MenuItem::new("lyrics-source-credit", credit.name).on_click(
+                move |_, _, cx| {
+                    cx.open_url(credit.url);
+                },
+            ))
+        })
         .items(state.hits().iter().enumerate().map(|(index, hit)| {
             let kind = match (hit.lyrics.worded(), hit.lyrics.synced()) {
                 (true, _) => t!("lyrics-kind-words"),
@@ -68,7 +87,9 @@ pub(crate) fn lyrics_sources(
             let source = match hit.source {
                 lyrics::LOCAL => t!("lyrics-source-local"),
                 state::PERSONAL_LYRICS => t!("book-personal-source", source = &personal_source),
-                _ => hit.source.into(),
+                _ => lyrics::credit(hit.source)
+                    .map_or(hit.source, |credit| credit.name)
+                    .into(),
             };
             let label = t!("lyrics-source-option", source = &source, kind = &kind);
             let selected = state.current() == Some(hit);

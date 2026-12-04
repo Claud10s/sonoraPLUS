@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{Result, ensure};
 use music::Lyrics;
-use sha2::{Digest as _, Sha256};
 
 use super::BookData;
 
@@ -17,7 +16,7 @@ pub(super) fn save(data: &BookData) -> Result<()> {
     std::fs::create_dir_all(folder)?;
     for revision in data.revisions.values() {
         let identity = serde_json::to_vec(&(&revision.key, &revision.source, &revision.sheet))?;
-        let hash = format!("{:x}", Sha256::digest(identity));
+        let hash = super::store::digest(&identity);
         let name = format!(
             "{} - {} - {} - {}",
             component(&revision.track.artists),

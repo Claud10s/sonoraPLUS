@@ -357,10 +357,10 @@ impl Lyrics {
             .filter(|hit| hit.source != crate::PERSONAL_LYRICS)
             .cloned()
             && let Some(track) = self.playback.read(cx).track().cloned()
-            && let Some(id) = track.id.as_deref()
-            && let Some(provider) = self.session.read(cx).slug_for(id)
+            && let Some(id) = track.id.as_ref().map(ToString::to_string)
+            && let Some(provider) = self.session.read(cx).slug_for(&id)
         {
-            let key = crate::lyric_book::track_key(provider, id);
+            let key = crate::lyric_book::track_key(provider, &id);
             self.book.update(cx, |book, cx| {
                 book.save(key, hit.lyrics, hit.source.into(), cx)
             });

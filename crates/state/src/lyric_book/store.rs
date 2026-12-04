@@ -263,7 +263,7 @@ impl BookStore {
                         ..Track::default()
                     },
                     r.get::<_, i64>(7)?.max(0) as u64,
-                    r.get::<_, u64>(8)?,
+                    r.get::<_, i64>(8)?.max(0) as u64,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -363,6 +363,10 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+/// Stable lowercase SHA-256 names for revisions and exported lyric files.
+pub(super) fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

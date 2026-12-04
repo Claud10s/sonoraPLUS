@@ -1144,6 +1144,7 @@ impl Render for LyricsMonitor {
             .text_color(theme.foreground)
             .font(crate::root::ui_font(
                 Sonora::global(cx).settings.read(cx).font(),
+                i18n::language() == i18n::Language::Persian,
             ))
             .child(
                 div()
