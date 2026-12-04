@@ -1,7 +1,10 @@
 //! Links handed to the app from outside, by the system or on the command line, opened on the
-//! provider they belong to. Sonora's own `sonora:` links offer a theme to install instead.
+//! provider they belong to. Sonora's own `sonora:` links offer a theme to install, or name nothing
+//! and only bring the window forward. Links going out are here too, when the provider's server
+//! has to make one before it can be copied.
 
-use gpui::{Context, Entity, EventEmitter, Task};
+use gpui::{App, ClipboardItem, Context, Entity, EventEmitter, Task};
+use music::MediaKind;
 use music::link::{self, Linked};
 
 use crate::settings::{is_own_link, read_theme_link};
@@ -29,6 +32,8 @@ pub struct Links {
     settings: Entity<AppSettings>,
     waiting: Option<Waiting>,
     following: Option<Task<()>>,
+    /// The share link the provider's server is making, copied once it arrives.
+    sharing: Option<Task<()>>,
     theme: Option<ThemeOffer>,
 }
 
@@ -49,14 +54,43 @@ impl Links {
             settings,
             waiting: None,
             following: None,
+            sharing: None,
             theme: None,
         }
     }
 
-    /// Opens `text` when it is a provider's link or Sonora's own and says whether it was one. A
-    /// short link is followed first, so what it points at opens a moment later. A `sonora:` link
-    /// that does not read as a theme is refused with a toast.
+    /// Recognizes provider links and Sonora links without opening them or fetching short links.
+    pub fn recognizes(&self, text: &str, cx: &App) -> bool {
+        is_own_link(text) || self.session.read(cx).read_link(text).is_some()
+    }
+
+    /// Opens provider links, browser handoffs and theme offers, returning whether the link was handled.
+    /// A bare Sonora link opens nothing and leaves a pending link alone, since the caller raises the
+    /// window. Any other recognized link cancels the previous resolution and waiting destination.
     pub fn open(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.recognizes(text, cx) {
+            return false;
+        }
+        // A bare link opens nothing, so it must not cancel a pending link.
+        if is_bare_own_link(text) {
+            return true;
+        }
+        self.following = None;
+        self.waiting = None;
+        if let Some(address) = link::address(text).filter(|address| {
+            address.scheme() == "sonora"
+                && address
+                    .host_str()
+                    .is_some_and(|host| host.eq_ignore_ascii_case("open"))
+        }) {
+            if let Some(target) = link::query(&address, "url")
+                && self.session.read(cx).read_link(&target).is_some()
+            {
+                return self.open(&target, cx);
+            }
+            Toasts::show(Outcome::Failed, "toast-link-unreadable", cx);
+            return true;
+        }
         if is_own_link(text) {
             match read_theme_link(text) {
                 Ok(offer) => {
@@ -78,6 +112,32 @@ impl Links {
             linked => self.arrive(slug, linked, cx),
         }
         true
+    }
+
+    /// Asks the signed-in provider's server for a public link to `id` and copies it. A newer
+    /// request replaces one still running, and a failure shows as a toast.
+    pub fn share(&mut self, kind: MediaKind, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.session.read(cx).client() else {
+            return Toasts::show(Outcome::Failed, "toast-share-failed", cx);
+        };
+        let work = async move { client.server_share(kind, &id).await };
+        self.sharing = Some(Io::global(cx).load(
+            work,
+            |this: &mut Self, made, cx| {
+                this.sharing = None;
+                match made {
+                    Ok(url) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(url));
+                        Toasts::show(Outcome::Done, "toast-link-copied", cx);
+                    }
+                    Err(error) => {
+                        log::warn!("links: cannot make a share link: {error:#}");
+                        Toasts::show(Outcome::Failed, "toast-share-failed", cx);
+                    }
+                }
+            },
+            cx,
+        ));
     }
 
     /// Fetches a short link and opens what its address or its page leads to on `slug`.
@@ -202,6 +262,54 @@ impl Links {
                 .update(cx, |devices, cx| devices.peek(&jam, cx)),
             Linked::Short => {}
             linked => cx.emit(Opened(linked)),
+        }
+    }
+}
+
+/// Whether a Sonora link names nothing to open: the bare scheme, or `sonora://open` without a `url`.
+fn is_bare_own_link(text: &str) -> bool {
+    if !is_own_link(text) {
+        return false;
+    }
+    let Some(address) = link::address(text) else {
+        return false;
+    };
+    let empty_path = matches!(address.path(), "" | "/");
+    match address.host_str() {
+        None | Some("") => empty_path && address.query().is_none_or(str::is_empty),
+        Some(host) => {
+            host.eq_ignore_ascii_case("open")
+                && empty_path
+                && link::query(&address, "url").is_none()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_sonora_link_with_nothing_to_open_is_bare() {
+        for link in [
+            "sonora:",
+            "sonora://",
+            "sonora:///",
+            "SONORA://",
+            "sonora://open",
+            "sonora://open?url=",
+            "SONORA://OPEN?url=",
+        ] {
+            assert!(is_bare_own_link(link), "{link}");
+            // `recognizes` must accept these, or `follow` treats them as files.
+            assert!(is_own_link(link), "{link}");
+        }
+        for link in [
+            "sonora://open?url=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc",
+            "sonora://theme/abc",
+            "sonora:open",
+        ] {
+            assert!(!is_bare_own_link(link), "{link}");
         }
     }
 }

@@ -126,8 +126,8 @@ impl LyricBook {
 
     pub fn current_key(&self, cx: &gpui::App) -> Option<String> {
         let track = self.playback.read(cx).track()?;
-        let id = track.id.as_deref()?;
-        Some(track_key(self.session.read(cx).slug_for(id)?, id))
+        let id = track.id.as_ref()?.to_string();
+        Some(track_key(self.session.read(cx).slug_for(&id)?, &id))
     }
 
     pub fn remember(&mut self, provider: String, track: Track, cx: &mut Context<Self>) {
@@ -152,13 +152,13 @@ impl LyricBook {
         let Some(track) = playback.track().cloned() else {
             return;
         };
-        let Some(id) = track.id.as_deref() else {
+        let Some(id) = track.id.as_ref().map(ToString::to_string) else {
             return;
         };
-        let Some(provider) = self.session.read(cx).slug_for(id).map(str::to_owned) else {
+        let Some(provider) = self.session.read(cx).slug_for(&id).map(str::to_owned) else {
             return;
         };
-        let key = track_key(&provider, id);
+        let key = track_key(&provider, &id);
         let position = playback.position();
         let playing = *playback.state() == PlaybackState::Playing;
         if self.listening.as_ref() != Some(&key) {
@@ -305,7 +305,7 @@ impl LyricBook {
                     .cloned()
                     .ok_or_else(|| anyhow::anyhow!("unknown track"))?;
                 let sheet = match (text_only, revision.sheet) {
-                    (true, Sheet::Synced { lines }) => Sheet::plain(
+                    (true, Sheet::Synced { lines }) => lyrics::plain(
                         lines
                             .iter()
                             .map(|l| l.text.as_str())
@@ -332,22 +332,25 @@ impl LyricBook {
             .providers
             .iter()
             .filter(|p| settings.lyrics_provider_enabled(p.name()))
-            .filter(|p| !crate::Network::offline(cx) || p.name() == music::lyrics::LOCAL)
+            .filter(|p| !crate::Network::offline(cx) || p.name() == lyrics::LOCAL)
             .filter(|p| {
-                p.name() != music::lyrics::LOCAL
-                    || music::is_local_id(row.track.id.as_deref().unwrap_or_default())
+                p.name() != lyrics::LOCAL
+                    || row.track.id.as_ref().is_some_and(music::TrackId::is_local)
             })
             .filter(|p| {
-                p.name() == music::lyrics::LOCAL
-                    || !music::is_local_id(row.track.id.as_deref().unwrap_or_default())
+                p.name() == lyrics::LOCAL
+                    || !row.track.id.as_ref().is_some_and(music::TrackId::is_local)
                     || settings.lyrics_for_local_files()
             })
             .cloned()
             .collect();
-        let slug = self
-            .session
-            .read(cx)
-            .slug_for(row.track.id.as_deref().unwrap_or_default());
+        let slug = self.session.read(cx).slug_for(
+            &row.track
+                .id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        );
         let query = LyricsQuery {
             title: row.track.name.clone(),
             artist: row.track.artists.clone(),
@@ -355,7 +358,12 @@ impl LyricBook {
             duration: row.track.duration,
             track: slug.map(|provider| TrackKey {
                 provider,
-                id: row.track.id.clone().unwrap_or_default(),
+                id: row
+                    .track
+                    .id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
             }),
         };
         self.searching = true;
@@ -372,9 +380,9 @@ impl LyricBook {
                     hits.append(&mut found);
                 }
             }
-            let instrumental = music::lyrics::instrumental(&query, &hits);
+            let instrumental = lyrics::instrumental(&query, &hits);
             let retained = retained_answers(&query, hits.clone());
-            let hits = music::lyrics::rank(&query, hits);
+            let hits = lyrics::rank(&query, hits);
             anyhow::ensure!(
                 !hits.is_empty() || (total > 0 && answered == total),
                 "lyrics lookup incomplete"
@@ -520,11 +528,8 @@ impl LyricBook {
 /// Keeps the preferred answer first, then retains eligible originals from every service.
 /// Display ranking deduplicates equivalent text; a personal file library must not do so.
 pub(crate) fn retained_answers(query: &LyricsQuery, hits: Vec<LyricsHit>) -> Vec<LyricsHit> {
-    let mut retained = music::lyrics::rank(query, hits.clone());
-    music::lyrics::reshape(&mut retained);
-    retained.extend(
-        hits.into_iter()
-            .filter(|hit| music::lyrics::eligible(query, hit)),
-    );
+    let mut retained = lyrics::rank(query, hits.clone());
+    lyrics::reshape(&mut retained);
+    retained.extend(hits.into_iter().filter(|hit| lyrics::eligible(query, hit)));
     retained
 }

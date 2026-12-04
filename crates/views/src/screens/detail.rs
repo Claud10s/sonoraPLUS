@@ -1,18 +1,18 @@
-use gpui::accesskit::{Role, Toggled};
+use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, Hsla, Pixels, Point, Render, ScrollHandle, SharedString,
-    WeakEntity, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Entity, Hsla, Pixels, Point, Render, ScrollHandle,
+    SharedString, WeakEntity, Window, div, px,
 };
 
 use std::rc::Rc;
 
 use i18n::t;
-use music::{Album, AlbumDetail, Playlist, ReleaseType, Track};
+use music::{Album, AlbumDetail, Arrival, Playlist, ReleaseType, Track};
 use router::{Destination, navigate};
 use state::{
-    AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, Origin, Playback, Progress,
-    Sonora,
+    AppSettings, Collection, Detail, DownloadsChanged, LibraryEvent, Origin, Outcome, Playback,
+    Progress, Reorder, Shelf, Sonora, Toasts,
 };
 use ui::{
     ActiveTheme as _, ArrowRing, Button, InlineLink, InlineLinks, Menu, Picker, Popovers, Popup,
@@ -27,10 +27,11 @@ use crate::shared::menus::{album_menu, playlist_menu};
 use crate::shared::trouble;
 
 use crate::chrome::tools::{self, Sliders};
-use crate::chrome::{Chrome, Searchable, Toolbar, Tooled};
+use crate::chrome::{Chrome, Searchable, Tool, Toolbar, Tooled};
 use crate::shared::album_grid::CardGrid;
+use crate::shared::blend::Joined;
 use crate::shared::cards;
-use crate::shared::confirm::Confirm;
+use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     ACTION_GAP, HeroMetaStrip, HeroPlayButton, PageHero, copyright_notices, release_date_label,
 };
@@ -47,34 +48,11 @@ enum Saveable {
     Playlist(Playlist),
 }
 
-/// Which list the recommendation rail shows: releases, or artists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RailTab {
-    Albums,
-    Artists,
-}
-
-impl RailTab {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Albums => "rail-tab-albums",
-            Self::Artists => "rail-tab-artists",
-        }
-    }
-
-    fn label(self) -> SharedString {
-        match self {
-            Self::Albums => t!("album-tab-albums"),
-            Self::Artists => t!("album-tab-artists"),
-        }
-    }
-}
-
 struct DetailTracks(Entity<Detail>);
 
 impl Tracks for DetailTracks {
-    fn tracks<'a>(&self, cx: &'a App) -> &'a [Track] {
-        self.0.read(cx).tracks()
+    fn tracks<'a>(&self, cx: &'a App) -> Joined<'a, Track> {
+        self.0.read(cx).tracks().into()
     }
 
     fn is_loading(&self, cx: &App) -> bool {
@@ -95,6 +73,21 @@ impl Tracks for DetailTracks {
             },
         )
     }
+
+    /// Your own playlist's songs come in the order its provider says. Anyone else's playlist is
+    /// in its curator's order, and an album's never by when they were added.
+    fn arrival(&self, cx: &App) -> Option<Arrival> {
+        let detail = self.0.read(cx);
+        if detail.kind() != Some(Collection::Playlist) || !detail.playlist()?.owned {
+            return None;
+        }
+        let shelf = Shelf::of(detail.id()?);
+        Sonora::global(cx)
+            .session
+            .read(cx)
+            .capabilities_of(shelf)
+            .playlist_arrival
+    }
 }
 
 pub(crate) struct DetailView {
@@ -107,16 +100,18 @@ pub(crate) struct DetailView {
     settings: Entity<AppSettings>,
     section: &'static str,
     sorted: Option<String>,
+    /// The row the listener last moved and the track on it, kept picked across rebuilds.
+    moved: Option<(usize, music::TrackId)>,
     shown: Option<String>,
     context_menu: Option<Point<Pixels>>,
+    cover_viewer: Entity<CoverViewer>,
     toolbar: Entity<Toolbar>,
     popovers: Popovers,
     sliders: Sliders,
     me: WeakEntity<Self>,
-    /// The recommendation rail under the table.
+    /// The recommendation rails under the table, in page order: releases, then similar
+    /// artists.
     rails: Vec<Rail>,
-    /// Which list the recommendation rail shows.
-    rail_tab: RailTab,
 }
 
 impl DetailView {
@@ -134,8 +129,6 @@ impl DetailView {
 
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
-        let scroll = scrollbar.read(cx).scroll().clone();
-
         let table = cx.new(|cx| {
             let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(id));
             crate::shared::tracks::follow_downloads(cx);
@@ -176,15 +169,15 @@ impl DetailView {
             let source = source.table(cx.weak_entity());
             let mut delegate = TableDelegate::new(source, width, cx).with_column_menu(&PINNED);
             delegate.set_layout(saved, cx);
-            TableState::new(delegate, cx).follow(scroll)
+            TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
 
         cx.observe(&detail, |this, detail, cx| {
             let shown = detail.read(cx).id().map(str::to_owned);
             if this.shown != shown {
                 this.shown = shown;
+                this.moved = None;
                 this.rails.clear();
-                this.rail_tab = RailTab::Albums;
                 this.scrollbar
                     .read(cx)
                     .scroll()
@@ -230,6 +223,18 @@ impl DetailView {
             .detach();
         }
 
+        if section == "album" {
+            cx.subscribe(&detail, |_, _, event, cx| {
+                let state::DetailEvent::AlbumGone(id) = event;
+                if router::trail(cx).read(cx).current()
+                    == router::Destination::Album(id.clone().into())
+                {
+                    router::replace(router::Destination::Library(router::LibraryTab::Albums), cx);
+                }
+            })
+            .detach();
+        }
+
         // Progress only redraws the download button. A filtered table rebuilds when what it
         // shows may have changed, since a rebuild drops the open menu and the selection.
         let downloads = Sonora::global(cx).downloads.clone();
@@ -259,15 +264,31 @@ impl DetailView {
 
         cx.subscribe(&table, |this, _, event, cx| match event {
             TableEvent::DoubleClicked(display) => {
-                page::play(&this.table, &this.playback, *display, cx)
+                if !this.detail.read(cx).previewing_playlist() {
+                    page::play(&this.table, &this.playback, *display, cx);
+                }
             }
             TableEvent::Activated(display) => {
-                page::play_or_toggle(&this.table, &this.playback, *display, cx)
+                if !this.detail.read(cx).previewing_playlist() {
+                    page::play_or_toggle(&this.table, &this.playback, *display, cx);
+                }
             }
             TableEvent::Removed => drop_picked(&this.table, cx),
+            TableEvent::Moved { from, to } => this.move_track(*from, *to, cx),
+            TableEvent::MoveRefused => {
+                let key = match this.detail.read(cx).reorder(cx) {
+                    Reorder::Ruled => "toast-playlist-reorder-ruled",
+                    _ => "toast-playlist-reorder-unsupported",
+                };
+                Toasts::show(Outcome::Info, key, cx)
+            }
             _ => this.persist(cx),
         })
         .detach();
+
+        let cover_viewer = cx.new(CoverViewer::new);
+        // The hero cover hides while the viewer shows it, until the cover lands back on it.
+        cx.observe(&cover_viewer, |_, _, cx| cx.notify()).detach();
 
         let me = cx.entity();
         let toolbar = Toolbar::searchable(&me, cx);
@@ -282,14 +303,15 @@ impl DetailView {
             settings,
             section,
             sorted: None,
+            moved: None,
             shown: None,
             context_menu: None,
+            cover_viewer,
             toolbar,
             popovers: Popovers::default(),
             sliders: Sliders::default(),
             me: me.downgrade(),
             rails: Vec::new(),
-            rail_tab: RailTab::Albums,
         };
         view.restore_filters(cx);
         view
@@ -312,10 +334,44 @@ impl DetailView {
         });
     }
 
+    /// Rebuilds the rows with nothing picked, except a row the listener just moved, which
+    /// stays picked while the pick and the track are still on it, so the next Alt+arrow moves
+    /// it on.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let tracks = self.detail.read(cx).tracks();
+        let picked = self.table.read(cx).delegate().selected();
+        let moved = self.moved.take().filter(|(row, id)| {
+            picked == Some(*row) && tracks.get(*row).and_then(|track| track.id.as_ref()) == Some(id)
+        });
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().clear_selection();
+            let delegate = table.delegate_mut();
+            delegate.clear_selection();
+            if let Some((row, _)) = &moved {
+                delegate.select(*row);
+            }
             table.rebuild(cx);
+        });
+        self.moved = moved;
+    }
+
+    /// Moves a playlist row, and picks it at its new place once the move has started.
+    fn move_track(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let started = self
+            .detail
+            .update(cx, |detail, cx| detail.move_track(from, to, cx));
+        if !started {
+            return;
+        }
+        let id = self
+            .detail
+            .read(cx)
+            .tracks()
+            .get(to)
+            .and_then(|track| track.id.clone());
+        self.moved = id.map(|id| (to, id));
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().select(to);
+            cx.notify();
         });
     }
 
@@ -366,7 +422,7 @@ impl DetailView {
         let header = self.detail.read(cx).header();
         let kind = header
             .map(|header| header.kind)
-            .or(self.detail.read(cx).kind())
+            .or_else(|| self.detail.read(cx).kind())
             .unwrap_or(Collection::Album);
         let release = header
             .and_then(|header| header.release)
@@ -379,13 +435,13 @@ impl DetailView {
             .map(|header| header.artist_refs.clone())
             .unwrap_or_default();
         let owner = header.and_then(|header| header.owner.clone());
-        let release_date = header.and_then(|header| header.release_date.as_deref());
+        let release_date = header.and_then(|header| header.release_date);
         let owner_name = header.and_then(|header| header.owner_name.clone());
         let track_count = header.map(|header| header.track_count).unwrap_or(0);
         let listed = self.detail.read(cx).tracks();
         let duration: std::time::Duration = listed.iter().map(|track| track.duration).sum();
         let eyebrow = match kind {
-            Collection::Playlist => t!("detail-playlist"),
+            Collection::Playlist => t!("kind-playlist"),
             Collection::Album => i18n::lookup(cards::release_key(release), None),
         };
 
@@ -423,9 +479,13 @@ impl DetailView {
             strip = strip.text(runtime(duration));
         }
 
-        let play = HeroPlayButton::listed("play-detail", &self.table, self.playback.clone());
-        let shuffle =
+        let mut play = HeroPlayButton::listed("play-detail", &self.table, self.playback.clone());
+        let mut shuffle =
             HeroPlayButton::shuffle_listed("shuffle-detail", &self.table, self.playback.clone());
+        if self.detail.read(cx).previewing_playlist() {
+            play = play.load_origin(None);
+            shuffle = shuffle.load_origin(None);
+        }
         let menu = self.menu(cx);
         // Buttons whose action the overflow menu also offers fold into it from the right when
         // the row runs out of room, Download first and Shuffle last. Play and More always show.
@@ -469,7 +529,12 @@ impl DetailView {
             .children(overflow);
 
         let cover = header.and_then(|header| header.cover.clone());
-        let pin = self.detail.read(cx).id().map(|id| {
+        let detail = self.detail.read(cx);
+        let pin = match kind {
+            Collection::Album => detail.album().map(|album| album.id.as_str()),
+            Collection::Playlist => detail.id(),
+        }
+        .map(|id| {
             let kind = match kind {
                 Collection::Album => PinKind::Album,
                 Collection::Playlist => PinKind::Playlist,
@@ -478,10 +543,23 @@ impl DetailView {
         });
 
         let view = self.me.clone();
+        let view_cover = cover.clone().map(|cover| {
+            let view = self.me.clone();
+            let title = title.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                view.update(cx, |this, cx| {
+                    this.open_cover_viewer(title.clone(), cover.clone(), cx);
+                })
+                .ok();
+            }
+        });
         PageHero::new("detail-hero", title)
             .pending(header.is_none() && self.detail.read(cx).is_loading())
             .pin(pin)
             .cover(cover)
+            .cover_preview(header.and_then(|header| header.cover_preview.clone()))
+            .cover_away(self.cover_viewer.read(cx).is_open())
+            .when_some(view_cover, |hero, on_cover| hero.on_cover_click(on_cover))
             .eyebrow(eyebrow)
             .meta(strip)
             .actions(actions)
@@ -496,6 +574,14 @@ impl DetailView {
             .into_any_element()
     }
 
+    /// Opens the album's or the playlist's `large` cover in the viewer.
+    fn open_cover_viewer(&mut self, title: SharedString, large: String, cx: &mut Context<Self>) {
+        let owner = self.detail.read(cx).id().map(str::to_owned);
+        self.cover_viewer.update(cx, |viewer, cx| {
+            viewer.open(owner, title, large, false, cx);
+        });
+    }
+
     fn library_button(&self, cx: &App) -> Option<Button> {
         let theme = *cx.theme();
         let library = Sonora::global(cx).library.clone();
@@ -503,11 +589,12 @@ impl DetailView {
         let id = detail.id()?.to_owned();
 
         let (target, saved, busy) = match detail.header()?.kind {
-            Collection::Album => (
-                Saveable::Album(detail.album()?.clone()),
-                library.read(cx).saved_album(&id),
-                library.read(cx).pending_album(&id),
-            ),
+            Collection::Album => {
+                let album = detail.album()?.clone();
+                let saved = library.read(cx).saved_album(&album.id);
+                let busy = library.read(cx).pending_album(&album.id);
+                (Saveable::Album(album), saved, busy)
+            }
             Collection::Playlist => {
                 let known = library.read(cx).playlist(&id).cloned();
                 let playlist = known.clone().or_else(|| detail.playlist().cloned())?;
@@ -535,21 +622,23 @@ impl DetailView {
                 true => heart.tint(theme.primary),
                 false => heart,
             }
-            .on_click(move |_, _, cx| match &target {
-                Saveable::Album(album) if saved && !Confirm::unstarring(&album.id, cx) => {
-                    Confirm::albums(vec![album.clone()], cx)
-                }
-                Saveable::Album(album) => {
-                    library.update(cx, |library, cx| library.heart_album(album.clone(), cx));
-                }
-                Saveable::Playlist(playlist) if saved => {
-                    Confirm::playlists(vec![playlist.id.clone()], cx)
-                }
-                Saveable::Playlist(playlist) => {
-                    library.update(cx, |library, cx| {
+            .on_click(move |_, _, cx| {
+                library.update(cx, |library, cx| match &target {
+                    // Over a catalog the heart only unstars, so it is the way back and needs no
+                    // toast.
+                    Saveable::Album(album)
+                        if saved && !library.shape(Shelf::of(&album.id)).is_catalog() =>
+                    {
+                        library.toggle_album(album.clone(), cx)
+                    }
+                    Saveable::Album(album) => library.heart_album(album.clone(), cx),
+                    Saveable::Playlist(playlist) if saved => {
+                        library.remove_playlist_from_library(playlist.id.clone(), cx)
+                    }
+                    Saveable::Playlist(playlist) => {
                         library.add_playlist_to_library(playlist.clone(), cx)
-                    });
-                }
+                    }
+                });
             }),
         )
     }
@@ -573,7 +662,7 @@ impl DetailView {
         }
         let album = detail.album().cloned();
         let playlist = detail.playlist().cloned();
-        let tracks = detail.tracks().to_vec();
+        let page = self.detail.clone();
         let share = downloads.read(cx).share(kind, &id);
         let ring = |done: f32, color: Hsla| {
             ArrowRing::new("detail-download-ring", Some(done)).color(color)
@@ -594,14 +683,15 @@ impl DetailView {
             }
             .on_click(move |_, _, cx| {
                 downloads.update(cx, |downloads, cx| match (progress, &album, &playlist) {
-                    (None | Some(Progress::Failed), Some(album), _) => {
-                        downloads.download_album(
-                            AlbumDetail {
-                                album: album.clone(),
-                                tracks: tracks.clone(),
-                            },
-                            cx,
-                        );
+                    (None | Some(Progress::Failed), Some(_), _) => {
+                        // Both come from the page as it is now, so a render never copies the
+                        // whole track list and the album always goes with its own tracks.
+                        let page = page.read(cx);
+                        let Some(album) = page.album().cloned() else {
+                            return;
+                        };
+                        let tracks = page.tracks().to_vec();
+                        downloads.download_album(AlbumDetail { album, tracks }, cx);
                     }
                     (None | Some(Progress::Failed), None, Some(playlist)) => {
                         downloads.download_playlist_by_id(playlist, cx);
@@ -613,132 +703,102 @@ impl DetailView {
         )
     }
 
-    /// The recommendation rail under the table, on album pages only: related releases
-    /// under the albums tab, similar artists under the artists tab. The tabs show while
-    /// both lists hold something. A rail still on its way reads as skeletons only while
-    /// nothing of it is up.
+    /// The recommendation rails under the table, on album pages only: related releases,
+    /// then similar artists, each shown while its list holds something. While nothing of
+    /// either is up yet, a pending releases rail stands in for both.
     fn recommended(
         &self,
         window: &Window,
         notify: &Rc<dyn Fn(&mut App)>,
         cx: &mut App,
     ) -> Vec<AnyElement> {
-        let grid = CardGrid::layout(self.width - cx.theme().metrics.inset * 2.);
+        let grid = CardGrid::layout(self.width - cx.theme().metrics.inset * 2., window);
         let card = grid.card;
         let columns = grid.columns.max(1);
         let detail = self.detail.read(cx);
-        if detail.album().is_none() {
+        let Some(album) = detail.album() else {
             return Vec::new();
-        }
+        };
+        let title = match detail.more_by() && !album.artists.is_empty() {
+            true => t!("album-more-by", artist = album.artists.clone()),
+            false => t!("album-also-like"),
+        };
         let filling = detail.is_filling();
         let albums = detail.also_like().len();
         let artists = detail.similar().len();
         if albums == 0 && artists == 0 {
             return match filling {
-                true => vec![Rail::pending(
-                    t!("album-also-like"),
-                    card,
-                    columns,
-                    window,
-                    cx,
-                )],
+                true => vec![Rail::pending(title, card, columns, window, cx)],
                 false => Vec::new(),
             };
         }
-        // A tab without a list behind it is not one the page can be on.
-        let tab = match self.rail_tab {
-            RailTab::Albums if albums == 0 => RailTab::Artists,
-            RailTab::Artists if artists == 0 => RailTab::Albums,
-            tab => tab,
-        };
 
-        let opened = self.me.clone();
-        let tabs = match albums > 0 && artists > 0 {
-            false => None,
-            true => {
-                let opened = opened.clone();
-                Some(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .children([RailTab::Albums, RailTab::Artists].into_iter().map(|tab| {
-                            let opened = opened.clone();
-                            Button::new(tab.id())
-                                .label(tab.label())
-                                .small()
-                                .outline()
-                                .selected(tab == self.rail_tab)
-                                .aria_toggled(Toggled::from(tab == self.rail_tab))
-                                .on_click(move |_, _, cx| {
-                                    opened
-                                        .update(cx, |this, cx| {
-                                            if this.rail_tab == tab {
-                                                return;
-                                            }
-                                            this.rail_tab = tab;
-                                            for rail in &this.rails {
-                                                rail.rewind();
-                                            }
-                                            cx.notify();
-                                        })
-                                        .ok();
-                                })
-                        }))
-                        .into_any_element(),
-                )
-            }
-        };
-        let count = match tab {
-            RailTab::Albums => albums,
-            RailTab::Artists => artists,
-        };
-        vec![self.rails[0].render(
-            RailSpec {
-                tag: "detail-also-like",
-                place: 0,
-                title: t!("album-also-like"),
-                count,
-                tile: card,
-                columns,
-                tabs,
-            },
-            window,
-            cx,
-            notify,
-            move |position, _, cx| {
-                let Some(view) = opened.upgrade() else {
-                    return div().into_any_element();
-                };
-                let held = view.read(cx);
-                let detail = held.detail.read(cx);
-                match tab {
-                    RailTab::Albums => {
-                        let Some(album) = detail.also_like().get(position) else {
-                            return div().into_any_element();
-                        };
-                        let id = SharedString::from(format!("detail-also-like-{}", album.id));
-                        cards::album_card(id, album, &held.playback, cx)
-                            .tile(card)
-                            .flat()
-                            .aria_position_in_set(position + 1)
-                            .aria_size_of_set(count)
-                            .into_any_element()
-                    }
-                    RailTab::Artists => {
-                        let Some(artist) = detail.similar().get(position) else {
-                            return div().into_any_element();
-                        };
-                        let id = SharedString::from(format!("detail-similar-{}", artist.id));
-                        cards::artist_card(id, artist, &held.playback, cx)
-                            .tile(card)
-                            .flat()
-                            .aria_position_in_set(position + 1)
-                            .aria_size_of_set(count)
-                            .into_any_element()
-                    }
-                }
-            },
-        )]
+        let mut rails = Vec::new();
+        if albums > 0 {
+            let opened = self.me.clone();
+            rails.push(self.rails[0].render(
+                RailSpec {
+                    tag: "detail-also-like",
+                    place: 0,
+                    title,
+                    count: albums,
+                    tile: card,
+                    columns,
+                },
+                window,
+                cx,
+                notify,
+                move |position, _, cx| {
+                    let Some(view) = opened.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    let held = view.read(cx);
+                    let Some(album) = held.detail.read(cx).also_like().get(position) else {
+                        return div().into_any_element();
+                    };
+                    let id = SharedString::from(format!("detail-also-like-{}", album.id));
+                    cards::album_card(id, album, &held.playback, cx)
+                        .tile(card)
+                        .flat()
+                        .aria_position_in_set(position + 1)
+                        .aria_size_of_set(albums)
+                        .into_any_element()
+                },
+            ));
+        }
+        if artists > 0 {
+            let opened = self.me.clone();
+            rails.push(self.rails[1].render(
+                RailSpec {
+                    tag: "detail-similar",
+                    place: 1,
+                    title: t!("album-similar-artists"),
+                    count: artists,
+                    tile: card,
+                    columns,
+                },
+                window,
+                cx,
+                notify,
+                move |position, _, cx| {
+                    let Some(view) = opened.upgrade() else {
+                        return div().into_any_element();
+                    };
+                    let held = view.read(cx);
+                    let Some(artist) = held.detail.read(cx).similar().get(position) else {
+                        return div().into_any_element();
+                    };
+                    let id = SharedString::from(format!("detail-similar-{}", artist.id));
+                    cards::artist_card(id, artist, &held.playback, cx)
+                        .tile(card)
+                        .flat()
+                        .aria_position_in_set(position + 1)
+                        .aria_size_of_set(artists)
+                        .into_any_element()
+                },
+            ));
+        }
+        rails
     }
 
     /// The album's copyright and label lines under the table, or nothing on a playlist and on
@@ -790,6 +850,12 @@ impl DetailView {
 
 impl Render for DetailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = self.detail.read(cx);
+        let owner = detail.id().map(str::to_owned);
+        let cover = detail.header().and_then(|header| header.cover.clone());
+        self.cover_viewer.update(cx, |viewer, cx| {
+            viewer.close_if_stale(owner.as_deref(), cover.as_deref(), window, cx)
+        });
         if let Some(failure) = self.failure(cx) {
             return div()
                 .id("detail-failure")
@@ -802,14 +868,17 @@ impl Render for DetailView {
 
         self.table.claim(cx);
         let inset = cx.theme().metrics.inset;
-        let width = cells::content_width(window, Pixels::ZERO, cx);
+        let framed = page::framed(window, cx);
+        let width = page::bleed_width(window, cx);
         if (width - self.width).abs() >= px(0.5) {
             self.width = width;
             self.table.set_width(width, cx);
         }
 
-        let scroll = self.scrollbar.read(cx).scroll().clone();
-        let viewport = page::viewport(&scroll, inset, window);
+        let viewport = match framed {
+            true => page::past_border(page::viewport(&self.scrollbar, inset, window, cx)),
+            false => page::viewport(&self.scrollbar, inset, window, cx),
+        };
         self.table
             .update(cx, |table, _| table.set_viewport(viewport));
 
@@ -823,7 +892,7 @@ impl Render for DetailView {
             )
         });
 
-        while self.rails.is_empty() {
+        while self.rails.len() < 2 {
             self.rails.push(Rail::new(cx.entity_id()));
         }
         for rail in &self.rails {
@@ -840,15 +909,27 @@ impl Render for DetailView {
             .size_full()
             .child(
                 Scroller::new("detail-page", &self.scrollbar)
-                    .bottom_inset(crate::chrome::Chrome::bottom(cx))
+                    .hold()
+                    .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                    .top_inset(page::below_head(window, cx))
+                    .map(|page| crate::chrome::Chrome::sides(Pixels::ZERO, window, cx).pad(page))
                     .pt(inset)
                     .pb(inset)
                     .child(div().px(inset).child(self.header(window, cx)))
-                    .child(table(&self.table))
+                    .child(page::bleed(table(&self.table), framed, cx))
                     .children(self.notices(cx))
-                    .child(div().px(inset).pt_10().children(rails)),
+                    .child(
+                        div()
+                            .px(inset)
+                            .pt_10()
+                            .flex()
+                            .flex_col()
+                            .gap_10()
+                            .children(rails),
+                    ),
             )
             .when_some(context_menu, |this, menu| this.child(menu))
+            .child(self.cover_viewer.clone())
             .into_any_element()
     }
 }
@@ -923,7 +1004,7 @@ impl Tooled for DetailView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, cx: &App) -> Vec<Tool> {
         let sifted = self.me.clone();
         let sorted = self.me.clone();
 

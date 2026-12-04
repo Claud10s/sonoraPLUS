@@ -17,10 +17,12 @@ const SCHEMA: &str = "
         size INTEGER NOT NULL,
         track TEXT NOT NULL
     );
-    CREATE TABLE IF NOT EXISTS local_folders (
+    DROP TABLE IF EXISTS local_folders;
+    CREATE TABLE IF NOT EXISTS local_dirs (
         path TEXT PRIMARY KEY,
         parent TEXT NOT NULL,
         mtime INTEGER NOT NULL,
+        cover TEXT,
         portrait TEXT
     );
     CREATE TABLE IF NOT EXISTS lyrics (
@@ -71,12 +73,22 @@ impl Cache {
     }
 
     pub fn write(&self, key: &str, value: &str, saved_at: i64) -> Result<()> {
+        self.write_snapshot(key, value, saved_at, false)
+    }
+
+    /// Writes a snapshot only if its load started after any snapshot already stored for the key.
+    pub fn write_newer(&self, key: &str, value: &str, started_at: i64) -> Result<()> {
+        self.write_snapshot(key, value, started_at, true)
+    }
+
+    fn write_snapshot(&self, key: &str, value: &str, saved_at: i64, ordered: bool) -> Result<()> {
         let connection = self.open()?;
         connection
             .execute(
                 "INSERT INTO snapshots (key, value, saved_at) VALUES (?, ?, ?)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, saved_at = excluded.saved_at",
-                params![key, value, saved_at],
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, saved_at = excluded.saved_at
+                 WHERE NOT ? OR excluded.saved_at > snapshots.saved_at",
+                params![key, value, saved_at, ordered],
             )
             .context("cannot write a cached value")?;
         Ok(())
@@ -144,9 +156,20 @@ impl Cache {
             .context("cannot trim cached lyrics")?;
         transaction.commit().context("cannot save cached lyrics")
     }
+
+    /// Deletes every sheet stored by a format other than `version`, which a reader would skip
+    /// anyway.
+    pub fn drop_lyrics_except(&self, version: u32) -> Result<()> {
+        let connection = self.open()?;
+        connection
+            .execute("DELETE FROM lyrics WHERE version <> ?", params![version])
+            .context("cannot drop outdated cached lyrics")?;
+        Ok(())
+    }
+
     /// A connection with every cache table in place. The local scan index reaches for this
     /// directly, the way local playlists do with [`crate::Database`].
     pub fn open(&self) -> Result<rusqlite::Connection> {
-        crate::connect(&self.path, SCHEMA, &self.ready, "the cache")
+        crate::connect(&self.path, SCHEMA, &self.ready, "the cache", false)
     }
 }

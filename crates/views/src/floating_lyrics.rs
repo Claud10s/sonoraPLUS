@@ -88,6 +88,7 @@ impl Render for FloatingLyrics {
             .text_color(theme.foreground)
             .font(crate::root::ui_font(
                 Sonora::global(cx).settings.read(cx).font(),
+                i18n::language() == i18n::Language::Persian,
             ))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_action(|_: &MinimizeWindow, window, _| window.minimize_window())

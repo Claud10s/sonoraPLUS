@@ -1,43 +1,65 @@
 use gpui::{AnyView, Context, Entity, MouseButton, NavigationDirection, Render, Task};
 use gpui::{App, Font, FontFallbacks, SharedString, StyleRefinement, font, prelude::*};
-use gpui::{Window, div};
+use gpui::{Pixels, Window, deferred, div};
 use input::{
     CloseWindow, MinimizeWindow, NavigateBack, NavigateForward, OpenFilter, OpenSearch,
-    OpenSettings, Refresh, ShowMembers, ToggleFullscreen, ToggleLyrics, ToggleQueue,
-    ToggleWindowFullscreen, ZoomWindow,
+    OpenSettings, Refresh, ShowMembers, ToggleFullscreen, ToggleLyrics, TogglePowerbar,
+    ToggleQueue, ToggleWindowFullscreen, ZoomWindow,
 };
-use router::{Destination, NavigationEvent, Screen, back, forward, navigate};
+use router::{Destination, NavigationEvent, back, forward, navigate};
 use state::{
     ArtistDetail, Detail, GenreDetails, Genres, HistoryState, Home, Io, Library, LibraryState,
     Network, Playback, Profile, Queue, Reconnected, SYSTEM_FONT, Scan, Search, Session,
-    SessionEvent, SessionState, Shelf, SideTab, SongDetail, Sonora,
+    SessionState, Shelf, SideTab, SongDetail, Sonora,
 };
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use ui::WindowFrame;
 use ui::{
-    ActiveTheme as _, Dismiss, Entrance, INPUT_CONTEXT, Look, Stillness, Theme, ThemeKind,
-    clear_listing,
+    ActiveTheme as _, Dismiss, Entrance, INPUT_CONTEXT, Look, Springs, Sprung, Stillness, Theme,
+    ThemeKind, Themed, clear_listing,
 };
 
 use crate::chrome::{
-    Busy, JamInvite, ThemeInvite, TitleBar, TitleBarEvent, TitleBarOptions, Toolbar, Tooled,
+    Busy, JamCode, JamInvite, JamJoin, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar,
+    TitleBarEvent, TitleBarOptions, ToastStack, Toolbar, Tooled,
 };
+use crate::screens::radio::RadioView;
 use crate::screens::search::SearchView;
 use crate::screens::settings::SettingsHeader;
 use crate::shared::ambient::{self, Ambient};
+use crate::shared::confirm::Confirm;
+use crate::shared::menus::CardMenu;
+use crate::shared::playlist_editor::PlaylistEditor;
+use crate::shared::powerbar::{Powerbar, PowerbarEvent};
+use crate::shared::smart_playlist::SmartPlaylistEditor;
+use crate::shared::soloist::SoloistSetup;
+use crate::shared::station_editor::StationEditor;
+use crate::shared::tag_editor::TagEditor;
 use crate::shared::tracks::{LIBRARY_COLUMNS, album_columns};
+use crate::shared::transport::{Backdrops, CoverAway, CoverFade, CoverRoom, ShellSwap};
+use crate::shared::widevine::WidevinePrompt;
 use crate::shells::Shell;
 use crate::shells::workspace::Workspace;
 use crate::{
     Adaptive, ArtistView, DetailView, EqualizerView, FullscreenView, GenreView, HistoryView,
-    HomeView, LibraryView, LoginView, SettingsView, SongView, UserView,
+    HomeView, LibraryView, LoginView, ReleasesView, SettingsView, SongView, UserView,
 };
+
+/// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
+/// the window.
+const SHELL_ZOOM: f32 = 0.03;
+/// How close the opening zoom comes to its end before it counts as landed.
+const SHELL_ZOOM_REST: f32 = 1e-3;
+/// The paint layer toasts take. Dialogs paint at 0 and menus at 1, so a toast shows over an
+/// open dialog and a menu opened after it still shows over the toast.
+const TOAST_LAYER: usize = 1;
 
 struct Screens {
     home: Entity<HomeView>,
     history: Entity<HistoryView>,
+    releases: Entity<ReleasesView>,
     library: Entity<LibraryView>,
-    local: Entity<LibraryView>,
+    radio: Entity<RadioView>,
     artist: Option<Entity<ArtistView>>,
     artist_detail: Option<Entity<ArtistDetail>>,
     album: Option<Entity<DetailView>>,
@@ -67,6 +89,56 @@ struct Shells {
     fullscreen: Entity<FullscreenView>,
 }
 
+/// The dialogs a track, playback or account action raises. The root draws them over whichever
+/// shell is up, so one raised from the fullscreen player opens there.
+struct Dialogs {
+    playlist_editor: Entity<PlaylistEditor>,
+    smart_playlist_editor: Entity<SmartPlaylistEditor>,
+    station_editor: Entity<StationEditor>,
+    tag_editor: Entity<TagEditor>,
+    confirm: Entity<Confirm>,
+    widevine: Entity<WidevinePrompt>,
+    soloist: Entity<SoloistSetup>,
+    jam_join: Entity<JamJoin>,
+    jam_code: Entity<JamCode>,
+    session_join: Entity<SessionJoin>,
+    session_code: Entity<SessionCode>,
+}
+
+impl Dialogs {
+    fn new(cx: &mut App) -> Self {
+        Self {
+            playlist_editor: PlaylistEditor::entity(cx),
+            smart_playlist_editor: SmartPlaylistEditor::entity(cx),
+            station_editor: StationEditor::entity(cx),
+            tag_editor: TagEditor::entity(cx),
+            confirm: Confirm::entity(cx),
+            widevine: cx.new(WidevinePrompt::new),
+            soloist: cx.new(SoloistSetup::new),
+            jam_join: cx.new(JamJoin::new),
+            jam_code: cx.new(JamCode::new),
+            session_join: cx.new(SessionJoin::new),
+            session_code: cx.new(SessionCode::new),
+        }
+    }
+
+    fn views(&self) -> [AnyView; 11] {
+        [
+            self.playlist_editor.clone().into(),
+            self.smart_playlist_editor.clone().into(),
+            self.station_editor.clone().into(),
+            self.tag_editor.clone().into(),
+            self.confirm.clone().into(),
+            self.widevine.clone().into(),
+            self.soloist.clone().into(),
+            self.jam_join.clone().into(),
+            self.jam_code.clone().into(),
+            self.session_join.clone().into(),
+            self.session_code.clone().into(),
+        ]
+    }
+}
+
 /// Which shell fills the window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RootView {
@@ -90,6 +162,17 @@ enum Focus {
     Fullscreen,
 }
 
+/// What a shell on its way out stands on, since neither shell paints a background of its own.
+enum Ground {
+    /// The page colour of the theme it wore.
+    Page,
+    /// The chrome's colour along the title bar's strip, for a workspace on a see-through window,
+    /// which paints the rest of its ground itself.
+    Bar,
+    /// The ambient field fullscreen was drawn over.
+    Field(Entity<Ambient>),
+}
+
 pub struct Root {
     session: Entity<Session>,
     playback: Entity<Playback>,
@@ -102,6 +185,11 @@ pub struct Root {
     jam_invite: Entity<JamInvite>,
     /// The question before a linked theme is installed, drawn over whichever shell is up.
     theme_invite: Entity<ThemeInvite>,
+    /// The quick search, drawn over whichever shell is up so it opens in fullscreen too.
+    powerbar: Entity<Powerbar>,
+    dialogs: Dialogs,
+    /// The toasts, hung above the player bar or the fullscreen dock, whichever shell is up.
+    toasts: Entity<ToastStack>,
     shells: Shells,
     view: RootView,
     signing_in: bool,
@@ -110,11 +198,24 @@ pub struct Root {
     navigation_transition: Option<Task<()>>,
     /// The entrance the shell plays as the window moves from one shell to another.
     shell_entrance: Option<Entrance>,
+    /// How much of the fullscreen player its opening still hides, springing from 1 as it opens
+    /// to 0, where it lets go. The player fades in as it zooms up from a little smaller.
+    shell_zoom: Option<Sprung>,
+    /// How much of the fullscreen player is still showing over the workspace it gave way to,
+    /// springing from 1 as it closes to 0.
+    shell_leave: Option<Sprung>,
+    /// Whether the closing player has faded out and draws one last frame, in which the player
+    /// bar takes its cover back under the one that just landed on it.
+    shell_left: bool,
     /// The OS fullscreen move the next render owes the fullscreen view, true as it opens and
     /// false as it closes.
     os_follow: Option<bool>,
     /// Whether the window is in OS fullscreen because opening the fullscreen view put it there.
     os_entered: bool,
+    /// The theme the shell wore when the window last moved off it. Fullscreen wears its own
+    /// over the ambient field, so the shell fading out keeps this one while the shell coming in
+    /// already wears the window's.
+    parted: Option<Theme>,
     screens: Screens,
     adaptive: Entity<Adaptive>,
     background: Option<gpui::WindowBackgroundAppearance>,
@@ -143,6 +244,9 @@ impl Root {
             if matches!(session.read(cx).state(), SessionState::SignedOut) {
                 this.navigation_transition = None;
                 this.shell_entrance = None;
+                this.shell_zoom = None;
+                this.shell_leave = None;
+                this.shell_left = false;
                 this.shells
                     .workspace
                     .update(cx, |workspace, cx| workspace.finish_transition(cx));
@@ -154,25 +258,6 @@ impl Root {
                 this.screens.playlist_detail = None;
             }
             cx.notify();
-        })
-        .detach();
-
-        cx.subscribe(&session, |_, session, event, cx| {
-            if matches!(event, SessionEvent::SignedIn) && !session.read(cx).authenticated() {
-                let settings = Sonora::global(cx).settings.clone();
-                let startup = settings.read(cx).startup().to_owned();
-                if Screen::from_id(&startup).is_some_and(Screen::needs_account) {
-                    settings.update(cx, |settings, cx| {
-                        settings.set_startup(Screen::Home.id(), cx);
-                    });
-                }
-                if matches!(
-                    router::trail(cx).read(cx).current(),
-                    Destination::Library(_)
-                ) {
-                    navigate(Destination::Home, cx);
-                }
-            }
         })
         .detach();
 
@@ -191,28 +276,37 @@ impl Root {
         })
         .detach();
 
-        let library_view = cx.new(|cx| {
-            LibraryView::new(
-                Shelf::Streaming,
-                library.clone(),
-                playback.clone(),
-                window,
-                cx,
-            )
-        });
-        let local_view = cx.new(|cx| {
-            LibraryView::new(Shelf::Local, library.clone(), playback.clone(), window, cx)
-        });
+        let library_view =
+            cx.new(|cx| LibraryView::new(library.clone(), playback.clone(), window, cx));
 
         let io = Io::global(cx);
         let home_state = cx.new(|cx| Home::new(library.clone(), session.clone(), io.clone(), cx));
         let home = cx.new(|cx| HomeView::new(home_state, playback.clone(), cx));
         let history = Sonora::global(cx).history.clone();
         let history = cx.new(|cx| HistoryView::new(history, playback.clone(), window, cx));
+        let releases = Sonora::global(cx).releases.clone();
+        let releases = cx.new(|cx| ReleasesView::new(releases, playback.clone(), cx));
+        let radio = cx.new(|cx| RadioView::new(playback.clone(), window, cx));
 
-        let queries = cx.new(|cx| Search::new(session.clone(), library.clone(), io.clone(), cx));
-        let suggestions =
-            cx.new(|cx| Search::new(session.clone(), library.clone(), io.clone(), cx));
+        let stations = Sonora::global(cx).radio_stations.clone();
+        let searcher = |cx: &mut Context<Search>| {
+            Search::new(
+                session.clone(),
+                library.clone(),
+                stations.clone(),
+                io.clone(),
+                cx,
+            )
+        };
+        let queries = cx.new(|cx| searcher(cx).with_column_previews());
+        let suggestions = cx.new(searcher);
+        // The quick search asks on its own, so typing in it leaves the search screen as it was.
+        let quick = cx.new(searcher);
+        let powerbar = Powerbar::entity(quick, playback.clone(), cx);
+        cx.subscribe(&powerbar, |this, _, event, cx| match event {
+            PowerbarEvent::Search(query) => this.search_for(query, cx),
+        })
+        .detach();
         let genres = cx.new(|cx| Genres::new(session.clone(), io.clone(), cx));
         let search = cx.new(|cx| {
             SearchView::new(
@@ -292,8 +386,19 @@ impl Root {
             .detach();
         update_focus_for_wake(window, cx);
 
+        // A focused element that leaves the page takes the focus with it, and the shell takes it
+        // up again.
+        cx.on_focus_lost(window, |_, window, cx| {
+            if let Some(fallback) = ui::focus_fallback(cx) {
+                window.focus(&fallback, cx);
+            }
+        })
+        .detach();
+
+        ui::WindowBlur::update(window, cx);
         window
-            .observe_window_appearance(|_, cx| {
+            .observe_window_appearance(|window, cx| {
+                ui::WindowBlur::update(window, cx);
                 let settings = Sonora::global(cx).settings.clone();
                 let reported = ThemeKind::reported(cx);
                 let changed = ThemeKind::assumed() != Some(reported);
@@ -323,7 +428,7 @@ impl Root {
             login,
             title_bar,
             shells: Shells {
-                workspace: workspace.clone(),
+                workspace,
                 fullscreen,
             },
             view: RootView::Workspace,
@@ -332,13 +437,18 @@ impl Root {
             pending: None,
             navigation_transition: None,
             shell_entrance: None,
+            shell_zoom: None,
+            shell_leave: None,
+            shell_left: false,
             os_follow: None,
             os_entered: false,
+            parted: None,
             screens: Screens {
                 home,
                 history,
+                releases,
                 library: library_view,
-                local: local_view,
+                radio,
                 artist: None,
                 artist_detail: None,
                 album: None,
@@ -362,6 +472,9 @@ impl Root {
             ambient,
             jam_invite: cx.new(JamInvite::new),
             theme_invite: cx.new(ThemeInvite::new),
+            powerbar,
+            dialogs: Dialogs::new(cx),
+            toasts: cx.new(ToastStack::new),
             background: None,
             font: None,
             #[cfg(target_os = "windows")]
@@ -464,10 +577,23 @@ impl Root {
         (view, detail)
     }
 
+    /// Opens the search page with the keyboard in its field. The shortcut and the sidebar's
+    /// Search entry come here, and nothing else focuses the field on its own.
     fn open_search(&mut self, cx: &mut Context<Self>) {
         navigate(Destination::Search, cx);
         self.pending = Some(Focus::Search);
         cx.notify();
+    }
+
+    /// Opens the search page with the full results for `query`. An empty query opens the page as
+    /// it was left.
+    fn search_for(&mut self, query: &str, cx: &mut Context<Self>) {
+        if !query.is_empty() {
+            self.screens
+                .search
+                .update(cx, |search, cx| search.search_for(query, cx));
+        }
+        self.open_search(cx);
     }
 
     /// Focuses the filter of the page on show. In settings that is the settings search.
@@ -527,6 +653,18 @@ impl Root {
                 }
             }
         }
+    }
+
+    /// Points the keyboard's fallback at the shell on show, or at nothing under the sign-in
+    /// screen. Without focus, every shortcut and every action a button dispatches stops at the
+    /// window's root and never reaches the handlers on this view.
+    fn follow_focus_fallback(&self, cx: &mut App) {
+        let fallback = match (self.signing_in, &self.view) {
+            (true, _) => None,
+            (false, RootView::Workspace) => Some(self.shells.workspace.read(cx).focus_handle()),
+            (false, RootView::Fullscreen) => Some(self.shells.fullscreen.read(cx).focus_handle()),
+        };
+        ui::set_focus_fallback(fallback, cx);
     }
 
     fn toggle_fullscreen(&mut self, cx: &mut Context<Self>) {
@@ -621,6 +759,7 @@ impl Root {
     fn loading(&self, destination: &Destination, cx: &App) -> Option<Busy> {
         let library = Sonora::global(cx).library.clone();
         let shelf = |shelf: Shelf| -> Busy {
+            let library = library.clone();
             Box::new(move |cx| matches!(library.read(cx).state(shelf), LibraryState::Loading))
         };
         Some(match destination {
@@ -632,11 +771,19 @@ impl Root {
                 let history = Sonora::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
             }
-            Destination::Library(_) => shelf(Shelf::Streaming),
-            Destination::Local(_) => {
+            Destination::Releases => {
+                let releases = Sonora::global(cx).releases.clone();
+                Box::new(move |cx| releases.read(cx).is_loading())
+            }
+            Destination::Radio => {
+                let radio = self.screens.radio.clone();
+                Box::new(move |cx| radio.read(cx).is_loading(cx))
+            }
+            Destination::Library(_) => {
                 let session = Sonora::global(cx).session.clone();
+                let streaming = shelf(Shelf::Streaming);
                 let local = shelf(Shelf::Local);
-                Box::new(move |cx| session.read(cx).scanning() || local(cx))
+                Box::new(move |cx| session.read(cx).scanning() || streaming(cx) || local(cx))
             }
             Destination::Album(_) => {
                 let detail = self.screens.album_detail.clone()?;
@@ -678,11 +825,19 @@ impl Root {
                 let history = Sonora::global(cx).history.clone();
                 history.update(cx, |history, cx| history.reload(cx));
             }
-            Destination::Library(_) => {
-                library.update(cx, |library, cx| library.reload(Shelf::Streaming, cx))
+            Destination::Releases => {
+                let releases = Sonora::global(cx).releases.clone();
+                releases.update(cx, |releases, cx| releases.reload(cx));
             }
-            Destination::Local(_) => {
-                library.update(cx, |library, cx| library.reload(Shelf::Local, cx))
+            Destination::Radio => self.screens.radio.update(cx, |radio, cx| radio.reload(cx)),
+            Destination::Library(_) => {
+                library.update(cx, |library, cx| {
+                    library.reload(Shelf::Streaming, cx);
+                    library.reload(Shelf::Local, cx);
+                });
+                self.screens
+                    .library
+                    .update(cx, |view, cx| view.reshuffle(cx));
             }
             Destination::Album(id) => {
                 if let Some(detail) = self.screens.album_detail.clone() {
@@ -721,12 +876,20 @@ impl Root {
         }
     }
 
-    /// Moves to `destination`. A move to another shell plays the entrance over the whole
-    /// window, a move within the workspace plays it over the page, and reduced motion skips
-    /// both.
+    /// Moves to `destination`. Opening the fullscreen player zooms it in, a move back to the
+    /// workspace plays the entrance over the whole window, a move within the workspace plays it
+    /// over the page, and reduced motion skips them all.
     fn transition_to(&mut self, destination: Destination, cx: &mut Context<Self>) {
+        if self.screens.song_detail.read(cx).lyrics_loading() {
+            self.screens
+                .song_detail
+                .update(cx, SongDetail::cancel_lyrics);
+        }
         self.navigation_transition = None;
         self.shell_entrance = None;
+        self.shell_zoom = None;
+        self.shell_leave = None;
+        self.shell_left = false;
 
         let next = RootView::of(&destination);
         let moving = next != self.view;
@@ -736,7 +899,19 @@ impl Root {
                 .update(cx, |workspace, cx| workspace.finish_transition(cx));
             self.show(destination, cx);
             if moving && !cx.reduce_motion() {
-                self.reveal_shell(cx);
+                // Set here rather than in render, so the cached player bar hears of it before
+                // the first frame of the move draws.
+                cx.set_global(match next {
+                    RootView::Fullscreen => ShellSwap::Opening,
+                    RootView::Workspace => ShellSwap::Closing,
+                });
+                match next {
+                    RootView::Fullscreen => self.shell_zoom = Some(Sprung::at(1.)),
+                    RootView::Workspace => {
+                        self.shell_leave = Some(Sprung::at(1.));
+                        self.reveal_shell(cx);
+                    }
+                }
             }
             return;
         }
@@ -773,14 +948,20 @@ impl Root {
         }));
     }
 
-    /// The font the window is set in, built again only once a different font is chosen.
+    /// The font the window is set in, built again only once a different font is chosen or Persian
+    /// is turned on or off, since Persian swaps the bundled interface font.
     fn font(&mut self, cx: &App) -> Font {
         let chosen = Sonora::global(cx).settings.read(cx).font();
+        let persian = i18n::language() == i18n::Language::Persian;
+        let key = match persian {
+            true => format!("{chosen}:fa"),
+            false => chosen.to_owned(),
+        };
         match &self.font {
-            Some((name, font)) if name == chosen => font.clone(),
+            Some((name, font)) if *name == key => font.clone(),
             _ => {
-                let font = ui_font(chosen);
-                self.font = Some((chosen.to_owned(), font.clone()));
+                let font = ui_font(chosen, persian);
+                self.font = Some((key, font.clone()));
                 font
             }
         }
@@ -807,6 +988,45 @@ impl Root {
         entrance.hidden()
     }
 
+    /// How much of the fullscreen player its opening zoom still hides, stepping the spring and
+    /// asking for the next frame while it runs. The player holds cached views, which replay the
+    /// opacity they were first painted with, so every frame of the fade repaints the window.
+    fn fullscreen_hidden(&mut self, window: &mut Window, cx: &Context<Self>) -> f32 {
+        let Some(zoom) = self.shell_zoom.as_mut() else {
+            return 0.;
+        };
+        let hidden = match self.view {
+            RootView::Fullscreen => zoom.follow(0., Springs::shell(), SHELL_ZOOM_REST, window, cx),
+            RootView::Workspace => 0.,
+        };
+        match hidden > 0. {
+            true => window.on_next_frame(|window, _| window.refresh()),
+            false => self.shell_zoom = None,
+        }
+        hidden
+    }
+
+    /// How much of the fullscreen player still shows over the workspace as it closes, stepping
+    /// the spring and repainting the window for every frame of the fade, as its opening does.
+    /// It runs at the pace the cover flies back to the player bar, and answers 0 for one frame
+    /// more once it is done, `None` when no player is closing.
+    fn fullscreen_left(&mut self, window: &mut Window, cx: &Context<Self>) -> Option<f32> {
+        let leave = self.shell_leave.as_mut()?;
+        let left = match self.view {
+            RootView::Workspace => {
+                leave.follow(0., Springs::ARTWORK_FLIGHT, SHELL_ZOOM_REST, window, cx)
+            }
+            RootView::Fullscreen => 0.,
+        };
+        if left <= 0. && std::mem::replace(&mut self.shell_left, true) {
+            self.shell_leave = None;
+            self.shell_left = false;
+            return None;
+        }
+        window.on_next_frame(|window, _| window.refresh());
+        Some(left)
+    }
+
     /// Loads the screen on show again, which is what a page that gave up while the network was
     /// gone needs once it is back. Focus stays where the user left it, since nothing moved.
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -829,7 +1049,7 @@ impl Root {
             self.screens.settings_open = open;
             self.screens
                 .settings
-                .update(cx, |view, _| view.set_open(open));
+                .update(cx, |view, cx| view.set_open(open, cx));
         }
         if let Destination::Settings(page) = destination {
             let page = *page;
@@ -844,6 +1064,7 @@ impl Root {
         let opening = matches!(destination, Destination::Fullscreen);
         if opening != matches!(self.view, RootView::Fullscreen) {
             self.os_follow = Some(opening);
+            self.parted = Some(*cx.theme());
             self.shells
                 .fullscreen
                 .update(cx, |fullscreen, cx| fullscreen.set_shown(opening, cx));
@@ -865,8 +1086,10 @@ impl Root {
         }
         self.announce_fullscreen(false, cx);
         self.view = RootView::Workspace;
-        self.pending = Some(match destination {
-            Destination::Search => Focus::Search,
+        // Only `open_search` hands the search field the keyboard, so coming back to the page from
+        // fullscreen or through history leaves the field alone.
+        self.pending = Some(match (&destination, self.pending.take()) {
+            (Destination::Search, Some(Focus::Search)) => Focus::Search,
             _ => Focus::Workspace,
         });
 
@@ -883,11 +1106,15 @@ impl Root {
                 toolbar = Some(history.read(cx).toolbar());
                 history.into()
             }
-            Destination::Local(tab) => {
-                let local = self.screens.local.clone();
-                local.update(cx, |local, cx| local.select(tab.into(), cx));
-                toolbar = Some(local.read(cx).toolbar());
-                local.into()
+            Destination::Releases => {
+                let releases = self.screens.releases.clone();
+                releases.update(cx, |releases, cx| releases.refresh(cx));
+                releases.into()
+            }
+            Destination::Radio => {
+                let radio = self.screens.radio.clone();
+                toolbar = Some(radio.read(cx).toolbar());
+                radio.into()
             }
             Destination::Library(tab) => {
                 self.screens
@@ -947,6 +1174,12 @@ impl Root {
             }
         };
 
+        if let Some(toolbar) = toolbar
+            .as_ref()
+            .filter(|toolbar| self.toolbar.as_ref() != Some(toolbar))
+        {
+            toolbar.update(cx, |toolbar, cx| toolbar.rest(cx));
+        }
         self.toolbar = toolbar;
 
         self.shells.workspace.update(cx, |workspace, cx| {
@@ -957,14 +1190,23 @@ impl Root {
 }
 
 const UI_FONT: &str = "Inter";
+/// The embedded Hangul-only font that draws Korean. It has no Latin, so it is never offered as
+/// the interface font.
+pub(crate) const HANGUL_FONT: &str = "Sonora Hangul";
 
-const SCRIPTS: [&str; 18] = [
+/// The embedded font that takes over from Inter while Persian is active. Persian text that falls
+/// back from Inter keeps Inter's line metrics and sits too low in buttons.
+const VAZIRMATN: &str = "Vazirmatn";
+
+const SCRIPTS: [&str; 20] = [
+    HANGUL_FONT,
     "Source Han Sans",
     "Noto Sans CJK JP",
     "Noto Sans CJK SC",
     "Noto Sans CJK TC",
     "Noto Sans CJK KR",
     "Noto Sans Arabic",
+    VAZIRMATN,
     "Noto Sans Hebrew",
     "Noto Sans Thai",
     "Noto Sans Devanagari",
@@ -979,12 +1221,14 @@ const SCRIPTS: [&str; 18] = [
     "Segoe UI Emoji",
 ];
 
-/// Resolves the configured font for the main and floating windows.
-pub(crate) fn ui_font(chosen: &str) -> Font {
+pub(crate) fn ui_font(chosen: &str, persian: bool) -> Font {
     match chosen == SYSTEM_FONT {
         true => Font {
             fallbacks: Some(scripts(false).clone()),
-            ..font(UI_FONT)
+            ..font(match persian {
+                true => VAZIRMATN,
+                false => UI_FONT,
+            })
         },
         false => Font {
             fallbacks: Some(scripts(true).clone()),
@@ -1012,6 +1256,60 @@ fn update_focus_for_wake(window: &Window, cx: &mut App) {
     wake.update(cx, |wake, cx| wake.set_focused(focused, cx));
 }
 
+/// How much of the see-through shell underneath has to show while the one over it shows `over`
+/// of itself, so the two let the desktop through exactly as much as one shell alone whose ground
+/// keeps `ground` of the desktop out, and their colours blend in step with `over`. Fading both
+/// linearly would leave the window clearer than either halfway through.
+fn stacked(over: f32, ground: f32) -> f32 {
+    ((1. - over) / (1. - ground * over).max(f32::EPSILON)).clamp(0., 1.)
+}
+
+/// The shell on its way out, in the `theme` it wore and on its `ground` when it had one, since
+/// neither shell paints a background of its own. It fills its box and keeps the top `bar` free
+/// for the title bar, so the caller places it to cover the bar's strip or to sit under it.
+fn parting(
+    theme: &Theme,
+    bar: Pixels,
+    radius: Option<Pixels>,
+    ground: Option<Ground>,
+    shell: impl IntoElement,
+) -> impl IntoElement {
+    let (page, strip, field) = match ground {
+        Some(Ground::Page) => (true, false, None),
+        Some(Ground::Bar) => (false, true, None),
+        Some(Ground::Field(field)) => (false, false, Some(field)),
+        None => (false, false, None),
+    };
+    Themed::new(
+        *theme,
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .pt(bar)
+            .when(page, |this| {
+                this.bg(theme.background)
+                    .when_some(radius, |this, radius| this.rounded(radius))
+            })
+            .when(strip, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(bar)
+                        .bg(theme.sidebar)
+                        .when_some(radius, |this, radius| this.rounded_t(radius)),
+                )
+            })
+            .text_color(theme.foreground)
+            .children(field)
+            .child(shell),
+    )
+}
+
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // An account that could not be reached is still an account, so nothing about a lost
@@ -1023,6 +1321,7 @@ impl Render for Root {
             SessionState::Authorizing(_) => self.signing_in,
         };
         self.signing_in = show_sign_in;
+        self.follow_focus_fallback(cx);
 
         match self.pending.take() {
             Some(Focus::Search) => self
@@ -1042,8 +1341,11 @@ impl Render for Root {
         self.follow_os_fullscreen(window, cx);
 
         let options = match show_sign_in {
+            // The sign-in screen runs under the bar, so the bar keeps only the window controls
+            // and its drag area over it.
             true => TitleBarOptions {
                 border: false,
+                transparent: true,
                 ..TitleBarOptions::default()
             },
             false => self.options(cx),
@@ -1122,6 +1424,8 @@ impl Render for Root {
         // background quad correct and costs nothing.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let radius = crate::chrome::window_radius(Sonora::global(cx).settings.read(cx), cx, window);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        window.set_client_corner_radii(gpui::Corners::all(radius.unwrap_or_default()));
         #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
         let radius: Option<gpui::Pixels> = None;
 
@@ -1132,16 +1436,136 @@ impl Render for Root {
 
         // The shell enters the way a page enters the workspace. An opaque window fades it
         // under a scrim of the page colour, which leaves the workspace's cached views alone,
-        // and a see-through one fades the shell itself. The scrim reaches the bottom corners
-        // of the window, so it rounds them. No shell takes the veil. The renderer drops a
-        // backdrop inside a filtered layer, so fullscreen's frosted controls would show flat
-        // until the veil lifted.
+        // and a see-through one fades the shell itself in under the player leaving, at the pace
+        // `stacked` gives so the window stays as see-through as it is. The scrim reaches the
+        // bottom corners of the window, so it rounds them. No shell takes the veil. The renderer
+        // drops a backdrop inside a filtered layer, so fullscreen's frosted controls would show
+        // flat until the veil lifted.
         let hidden = self.shell_hidden(window, cx);
         let dissolving = theme.transparent;
+        // A see-through workspace paints its chrome and its sheet itself, each once, and the
+        // page colour under them would stack a second alpha beneath both.
+        let grounded = dissolving && !show_sign_in && matches!(self.view, RootView::Workspace);
+        // Opening fullscreen fades the player in while it zooms up from a little smaller. The zoom is a paint filter, which drops the backdrop
+        // blurs inside it, so it lets go as soon as what is left of it is under half a pixel and
+        // the frosted controls get their blur back while the fade finishes.
+        let zooming = self.fullscreen_hidden(window, cx);
+        let left = self.fullscreen_left(window, cx);
+        let away = (zooming > 0. || left.is_some_and(|left| left > 0.))
+            && self.shells.fullscreen.read(cx).cover_flies(window);
+        if cx.try_global::<CoverAway>().is_none_or(|was| was.0 != away) {
+            cx.set_global(CoverAway(away));
+        }
+        // A player opening on its artwork tab below `Room::Wide` tucks the bar's cover away as
+        // it fades in, and one closing from there brings it back as it fades out, so the player
+        // bar under the fade moves along with the player's. The player is read only while it is
+        // drawn, so a closed one redraws nothing when it changes.
+        let drawn = matches!(self.view, RootView::Fullscreen) || left.is_some();
+        let room = match drawn && self.shells.fullscreen.read(cx).tucks_cover(window) {
+            false => 1.,
+            true => match self.view {
+                RootView::Fullscreen => zooming,
+                RootView::Workspace => left.map_or(1., |left| 1. - left),
+            },
+        };
+        if cx.try_global::<CoverRoom>().is_none_or(|was| was.0 != room) {
+            cx.set_global(CoverRoom(room));
+        }
+        let fade = 1. - zooming;
+        if cx.try_global::<CoverFade>().is_none_or(|was| was.0 != fade) {
+            cx.set_global(CoverFade(fade));
+        }
+        // The fullscreen button swaps in place for the whole move, the workspace's entrance
+        // included, since that scrim would otherwise dim the player bar's button once it is back.
+        let swap = match self.view {
+            RootView::Fullscreen if zooming > 0. => ShellSwap::Opening,
+            RootView::Workspace if left.is_some() || hidden > 0. => ShellSwap::Closing,
+            _ => ShellSwap::Settled,
+        };
+        if cx.try_global::<ShellSwap>().is_none_or(|was| *was != swap) {
+            cx.set_global(swap);
+        }
+        let viewport = window.viewport_size();
+        let reach = f32::from(viewport.width.max(viewport.height));
+        // Below `Room::Wide` the player keeps its controls where the player bar has them, so it
+        // only fades in, since a zoom would slide them off the bar's under the fade.
+        let grows = ui::Room::of(viewport.width).fits(ui::Room::Wide);
+        // How many pixels the zoom still takes off the window's longer side. It lets go once
+        // that is under one, half a pixel at each edge, and the backdrops it dropped rise from
+        // there.
+        let spread = zooming * SHELL_ZOOM * reach;
+        let zoom = (grows && spread / 2. >= 0.5).then_some(1. - SHELL_ZOOM * zooming);
+        let backdrops = match grows {
+            true => (1. - spread).clamp(0., 1.),
+            false => 1.,
+        };
+        if cx
+            .try_global::<Backdrops>()
+            .is_none_or(|was| was.0 != backdrops)
+        {
+            cx.set_global(Backdrops(backdrops));
+        }
+        // A settled player replays while the ambient field under it drifts. Every move between
+        // the shells renders it whole, since a cached view would replay the opacity and zoom it
+        // was cached under.
+        let settled = zooming == 0. && hidden == 0. && left.is_none();
         let shell = match self.view {
             RootView::Workspace => self.shells.workspace.clone().into_any_element(),
+            RootView::Fullscreen if settled => self
+                .shells
+                .fullscreen
+                .clone()
+                .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
+                .into_any_element(),
             RootView::Fullscreen => self.shells.fullscreen.clone().into_any_element(),
         };
+        // How far above the bottom of the window the toasts hang.
+        let floor = match self.view {
+            RootView::Workspace => PlayerBar::height(window, cx),
+            RootView::Fullscreen => FullscreenView::dock_height(cx),
+        };
+        // The shell on its way out keeps the theme it wore, so a light workspace stays light
+        // under the dark fullscreen coming in and the dark player stays dark over the workspace.
+        let parted = self.parted.unwrap_or(theme);
+        let bar = ui::snapped(theme.metrics.title_bar, window);
+        // While fullscreen opens, the workspace it leaves stays whole under the title bar and the
+        // player's ground fades in over it. gpui fades each primitive on its own rather than a
+        // subtree as one, so fading the workspace out instead would keep its stacked panels
+        // opaque while the page between them is already gone. A see-through window has nothing
+        // solid to cover, so there the workspace fades out under the ground coming in, at the
+        // pace that keeps the two together exactly as see-through as either. Nothing in it
+        // answers the pointer, since the player above it occludes the window.
+        let opening = zooming > 0. && matches!(self.view, RootView::Fullscreen);
+        let leaving = opening.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .when(dissolving, |this| {
+                    this.opacity(stacked(1. - zooming, theme.background.a))
+                })
+                .child(parting(
+                    &parted,
+                    bar,
+                    radius,
+                    Some(match parted.transparent {
+                        true => Ground::Bar,
+                        false => Ground::Page,
+                    }),
+                    self.shells.workspace.clone(),
+                ))
+        });
+        let arriving = opening.then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(1. - zooming)
+                .map(|this| match ambient {
+                    true => this.child(self.ambient.clone()),
+                    false => this
+                        .bg(theme.background)
+                        .when_some(radius, |this, radius| this.rounded(radius)),
+                })
+        });
         let shell = div()
             .relative()
             .flex()
@@ -1154,32 +1578,90 @@ impl Render for Root {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .when(hidden > 0. && dissolving, |this| this.opacity(1. - hidden))
+                    .when(hidden > 0. && dissolving, |this| {
+                        this.opacity(stacked(hidden, parted.background.a))
+                    })
+                    .when(zooming > 0., |this| this.opacity(1. - zooming).occlude())
+                    .when_some(zoom, |this, zoom| this.layer_scale(zoom))
                     .child(shell),
             )
+            // The scrim stops at the player bar, which the closing player hands its controls
+            // back to in place, so the bar is whole the moment the player starts to fade.
             .when(hidden > 0. && !dissolving, |this| {
                 this.child(
                     div()
                         .absolute()
-                        .inset_0()
-                        .when_some(radius, |this, radius| this.rounded_b(radius))
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom(PlayerBar::height(window, cx))
                         .bg(theme.background)
                         .opacity(hidden),
                 )
             })
+            // The fullscreen player fades out over the workspace it gives way to.
+            // Its cover draws above the fade and flies down onto the player bar's. Over a
+            // see-through workspace it fades out with that workspace's entrance instead.
+            .when_some(left, |this, left| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .top(-bar)
+                        .opacity(match grounded {
+                            true => hidden,
+                            false => left * left,
+                        })
+                        .child(parting(
+                            &parted,
+                            bar,
+                            radius,
+                            match ambient::shown(cx) {
+                                true => Some(Ground::Field(self.ambient.clone())),
+                                // The root lays no page colour under a see-through workspace,
+                                // so the player brings its own as it fades.
+                                false => grounded.then_some(Ground::Page),
+                            },
+                            self.shells.fullscreen.clone(),
+                        )),
+                )
+            })
+            // Deferred above the dialogs, which are deferred too, so a toast raised while one is
+            // open shows over it and its backdrop.
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(floor)
+                    .child(deferred(self.toasts.clone()).with_priority(TOAST_LAYER)),
+            )
+            // Mounted over both shells, so a menu left open while they swap draws once.
+            .child(CardMenu::entity(cx))
+            .children(self.dialogs.views())
             .child(self.jam_invite.clone())
-            .child(self.theme_invite.clone());
+            .child(self.theme_invite.clone())
+            .child(self.powerbar.clone());
 
         let root = div()
             .relative()
             .flex()
             .font(self.font(cx))
             .flex_col()
-            .size_full()
+            // Under a fractional scale a whole number of logical pixels can end between two
+            // device pixels. Laying the root out on the device grid keeps everything hung from
+            // the window's foot on it too, so the player bar draws the same at every height.
+            .w(ui::snapped(viewport.width, window))
+            .h(ui::snapped(viewport.height, window))
             .when_some(radius, |this, radius| {
                 this.rounded(radius).overflow_hidden()
             })
-            .when(!ambient, |this| this.bg(theme.background))
+            .when(!ambient && !opening && !grounded, |this| {
+                this.bg(theme.background)
+            })
             .text_color(theme.foreground)
             .capture_any_mouse_down(|_, window, cx| {
                 if ui::cancel_middle_scroll(cx) {
@@ -1234,26 +1716,47 @@ impl Render for Root {
             .on_action(
                 cx.listener(|this, _: &ToggleLyrics, _, cx| this.show_side(SideTab::Lyrics, cx)),
             )
+            .on_action(cx.listener(|this, _: &TogglePowerbar, window, cx| {
+                // The sign-in screen stands in for every shell, so there is nothing to search.
+                if !this.signing_in {
+                    Powerbar::toggle(window, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &ShowMembers, _, cx| this.reveal_side(SideTab::Members, cx)),
             )
             // The ambient background sits behind everything, title bar included.
-            .when(ambient, |this| this.child(self.ambient.clone()))
+            .when(ambient && !opening, |this| this.child(self.ambient.clone()))
+            .children(leaving)
+            .children(arriving)
+            // The sign-in screen fills the whole window, under the bar.
+            .when(show_sign_in, |this| {
+                this.child(div().absolute().inset_0().child(self.login.clone()))
+            })
             // The bar only changes when it is told to, so a frame drawn for the lyrics or the
             // progress bar replays it rather than building it again.
             .child(
-                self.title_bar.clone().cached(
-                    StyleRefinement::default()
-                        .w_full()
-                        .h(ui::snapped(theme.metrics.title_bar, window))
-                        .flex_none(),
-                ),
+                div()
+                    .w_full()
+                    .flex_none()
+                    // A see-through workspace's bar paints its own ground, so it fades in with
+                    // the rest of the workspace rather than standing whole under the player
+                    // leaving.
+                    .when(hidden > 0. && grounded, |this| {
+                        this.opacity(stacked(hidden, parted.background.a))
+                    })
+                    .child(
+                        self.title_bar.clone().cached(
+                            StyleRefinement::default()
+                                .w_full()
+                                .h(ui::snapped(theme.metrics.title_bar, window))
+                                .flex_none(),
+                        ),
+                    ),
             )
-            .when_else(
-                show_sign_in,
-                |this| this.child(div().flex().flex_1().min_h_0().child(self.login.clone())),
-                |this| this.child(shell),
-            );
+            .when(!show_sign_in, |this| this.child(shell));
+        // A closed menu or dialog fades out here, over everything else in the window.
+        let root = root.child(ui::lingers());
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let root = root.child(WindowFrame::new());
         root

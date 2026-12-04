@@ -4,13 +4,17 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use gpui::{App, Context, Entity};
-use music::{PinTarget, PinTargetKind};
+use music::{PinTarget, PinTargetKind, Track, TrackId};
 use ui::{Pin, PinKind};
 
 use crate::library::{Library, LibraryEvent, Shelf};
 use crate::session::Session;
 use crate::settings::AppSettings;
 use crate::{Outcome, Target, Toast, Toasts};
+
+/// The slug radio station pins are kept under. Sonora keeps its own stations whichever account
+/// is signed in, and a station plays from its address alone, so its pin never leaves with one.
+const STATIONS: &str = "radio";
 
 /// An automatic order for the pinned list. No sort at all means the order the user dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,20 +137,24 @@ impl Pins {
         }
     }
 
-    /// Every pin of the live providers, laid out the way the user asked for. The list is built
+    /// Every pin of the providers in use, laid out the way the user asked for. The list is built
     /// once per change and shared afterwards.
     pub fn entries(&self, cx: &App) -> Rc<Vec<Pin>> {
         self.laid
             .get_or_init(|| {
-                let slugs = self.session.read(cx).active_slugs();
+                let slugs = self.slugs(cx);
                 let mut pinned = self.settings.read(cx).pinned(&slugs);
+                let shelved = self.shelved(cx);
+                for pin in &mut pinned {
+                    refresh(pin, &shelved);
+                }
                 self.lay_out(&mut pinned, cx);
                 Rc::new(pinned)
             })
             .clone()
     }
 
-    /// Everything the live shelves hold that is not pinned: albums, artists and playlists, laid
+    /// Everything the shelves in use hold that is not pinned: albums, artists and playlists, laid
     /// out the same way the pins above them are. Nothing else a provider lists belongs here,
     /// since the sidebar can only open these three. Built once per change, like `entries`.
     pub fn library(&self, cx: &App) -> Rc<Vec<Pin>> {
@@ -155,13 +163,13 @@ impl Pins {
             .clone()
     }
 
-    /// A digest of the albums, artists and playlists the live shelves list, with the names
+    /// A digest of the albums, artists and playlists the shelves in use list, with the names
     /// and covers the sidebar shows for them.
     fn fingerprint(&self, cx: &App) -> u64 {
         let mut hasher = DefaultHasher::new();
         let library = self.library.read(cx);
         for shelf in [Shelf::Streaming, Shelf::Local] {
-            if self.session.read(cx).client_of(shelf).is_none() {
+            if !self.session.read(cx).shelf_in_use(shelf) {
                 continue;
             }
             let held = library.state(shelf);
@@ -192,34 +200,56 @@ impl Pins {
 
     fn gather_library(&self, cx: &App) -> Vec<Pin> {
         let pinned = self.dragged(cx);
-        let library = self.library.read(cx);
-        let mut rest = Vec::new();
-        for shelf in [Shelf::Streaming, Shelf::Local] {
-            if self.session.read(cx).client_of(shelf).is_none() {
-                continue;
-            }
-            let held = library.state(shelf);
-            rest.extend(held.playlists().iter().map(|playlist| {
-                Pin::new(PinKind::Playlist, &playlist.id, &playlist.name)
-                    .cover(playlist.cover.clone())
-            }));
-            rest.extend(held.albums().iter().map(|album| {
-                Pin::new(PinKind::Album, &album.id, &album.name)
-                    .cover(album.cover_large.clone().or_else(|| album.cover.clone()))
-            }));
-            rest.extend(held.artists().iter().map(|artist| {
-                Pin::new(PinKind::Artist, &artist.id, &artist.name).cover(artist.cover.clone())
-            }));
-        }
+        let mut rest = self.shelved(cx);
         rest.retain(|pin| !pinned.iter().any(|held| held.same(pin)));
         self.lay_out(&mut rest, cx);
         rest
     }
 
+    /// Every album, artist and playlist the shelves in use list, named and pictured as the
+    /// library has them now, in shelf order.
+    fn shelved(&self, cx: &App) -> Vec<Pin> {
+        let library = self.library.read(cx);
+        let mut shelved = Vec::new();
+        for shelf in [Shelf::Streaming, Shelf::Local] {
+            if !self.session.read(cx).shelf_in_use(shelf) {
+                continue;
+            }
+            let held = library.state(shelf);
+            shelved.extend(held.playlists().iter().map(|playlist| {
+                Pin::new(PinKind::Playlist, &playlist.id, &playlist.name)
+                    .cover(playlist.cover.clone())
+            }));
+            shelved.extend(held.albums().iter().map(|album| {
+                Pin::new(PinKind::Album, &album.id, &album.name)
+                    .cover(album.cover_large.clone().or_else(|| album.cover.clone()))
+            }));
+            shelved.extend(held.artists().iter().map(|artist| {
+                Pin::new(PinKind::Artist, &artist.id, &artist.name).cover(artist.cover.clone())
+            }));
+        }
+        shelved
+    }
+
     /// The pins in the order they are stored in, whatever the current sort shows.
     fn dragged(&self, cx: &App) -> Vec<Pin> {
-        let slugs = self.session.read(cx).active_slugs();
+        let slugs = self.slugs(cx);
         self.settings.read(cx).pinned(&slugs)
+    }
+
+    /// The slugs whose pins are shown: the accounts in use and the radio stations.
+    fn slugs(&self, cx: &App) -> Vec<&'static str> {
+        let mut slugs = self.session.read(cx).active_slugs();
+        slugs.push(STATIONS);
+        slugs
+    }
+
+    /// The slug a pin of `id` is kept under, or `None` when no account in use holds it.
+    pub fn slug_of(&self, id: &str, cx: &App) -> Option<&'static str> {
+        match id.starts_with(music::STATION_PREFIX) {
+            true => Some(STATIONS),
+            false => self.session.read(cx).slug_for(id),
+        }
     }
 
     /// The automatic order in effect, or `None` for the order the user dragged.
@@ -239,9 +269,9 @@ impl Pins {
     /// arrived in, which for the pins is the one the user dragged.
     fn lay_out(&self, pins: &mut [Pin], cx: &App) {
         match self.sort(cx) {
-            Some(PinSort::Alphabetical) => pins.sort_by_key(|pin| pin.title.to_lowercase()),
+            Some(PinSort::Alphabetical) => pins.sort_by_cached_key(|pin| pin.title.to_lowercase()),
             Some(PinSort::Kind) => {
-                pins.sort_by_key(|pin| (rank(pin.kind), pin.title.to_lowercase()))
+                pins.sort_by_cached_key(|pin| (rank(pin.kind), pin.title.to_lowercase()))
             }
             None => return,
         }
@@ -282,16 +312,17 @@ impl Pins {
     /// Pins at `gap`, a slot counted among the pins already shown, or moves an existing pin there.
     /// `None` appends, and never moves a pin that is already in the list.
     pub fn place(&mut self, pin: Pin, gap: Option<usize>, cx: &mut Context<Self>) {
-        let Some(slug) = self.session.read(cx).slug_for(&pin.id) else {
+        let Some(slug) = self.slug_of(&pin.id, cx) else {
             return;
         };
+        let pin = listed_station(pin, cx);
         let known = self.holds(&pin, cx);
         match gap {
             Some(_) => self.settle(cx),
             None if known => return,
             None => {}
         }
-        let slugs = self.session.read(cx).active_slugs();
+        let slugs = self.slugs(cx);
         self.settings.update(cx, |settings, cx| {
             settings.pin(slug, pin.clone(), gap, &slugs, cx)
         });
@@ -303,7 +334,7 @@ impl Pins {
 
     /// Unpins and reports it in a toast whose Undo pins it back into the same slot.
     pub fn unpin(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        let Some(slug) = self.session.read(cx).slug_for(&pin.id) else {
+        let Some(slug) = self.slug_of(&pin.id, cx) else {
             return;
         };
         let parted = self.part(slug, &pin, cx);
@@ -318,7 +349,7 @@ impl Pins {
         let pins = cx.weak_entity();
         let back = parted.clone();
         let toast = Toast::new(Outcome::Done, "toast-unpinned")
-            .name(parted.pin.title.clone())
+            .name(parted.pin.label())
             .target(target(&parted.pin))
             .undo(move |cx| {
                 pins.update(cx, |this, cx| this.restore(back.clone(), cx))
@@ -338,6 +369,24 @@ impl Pins {
         })
     }
 
+    /// Carries the pin of the station `was`, an id, over to the station as it is `now`, in the
+    /// same slot, or takes it down when `now` is `None`. Nothing happens when it is not pinned.
+    pub fn restation(&mut self, was: &str, now: Option<&Track>, cx: &mut Context<Self>) {
+        let old = Pin::new(PinKind::Station, was, "");
+        let Some(parted) = self.part(STATIONS, &old, cx) else {
+            return;
+        };
+        let now = now.and_then(station_pin);
+        let slugs = self.slugs(cx);
+        self.settings.update(cx, |settings, cx| {
+            settings.unpin(STATIONS, &old, cx);
+            if let Some(now) = now {
+                settings.pin(STATIONS, now, Some(parted.gap), &slugs, cx);
+            }
+        });
+        self.changed(cx);
+    }
+
     /// Pins a parted pin back into its slot, as an Undo does. Nothing happens when it is pinned
     /// already or its provider is no longer the live one.
     fn restore(&mut self, parted: Parted, cx: &mut Context<Self>) {
@@ -345,9 +394,8 @@ impl Pins {
         if self.holds(&pin, cx) {
             return;
         }
-        let session = self.session.read(cx);
-        let slugs = session.active_slugs();
-        if session.slug_for(&pin.id) != Some(slug) || !slugs.contains(&slug) {
+        let slugs = self.slugs(cx);
+        if self.slug_of(&pin.id, cx) != Some(slug) || !slugs.contains(&slug) {
             return;
         }
         self.settings.update(cx, |settings, cx| {
@@ -387,7 +435,7 @@ impl Pins {
             return;
         }
         let shown = self.entries(cx);
-        let slugs = self.session.read(cx).active_slugs();
+        let slugs = self.slugs(cx);
         self.settings.update(cx, |settings, cx| {
             settings.rearrange(&shown, &slugs, cx);
             settings.set_sidebar_pin_sort(None, false, cx);
@@ -398,7 +446,7 @@ impl Pins {
     /// Puts the local list back after the provider refused the change, and takes down the
     /// toast that reported an unpin the provider turned away.
     fn revert(&mut self, pin: Pin, attempted: bool, cx: &mut Context<Self>) {
-        let Some(slug) = self.session.read(cx).slug_for(&pin.id) else {
+        let Some(slug) = self.slug_of(&pin.id, cx) else {
             return;
         };
         if !attempted && let Some((toast, unpinned)) = self.unpinned.take() {
@@ -407,7 +455,7 @@ impl Pins {
                 false => self.unpinned = Some((toast, unpinned)),
             }
         }
-        let slugs = self.session.read(cx).active_slugs();
+        let slugs = self.slugs(cx);
         self.settings.update(cx, |settings, cx| match attempted {
             true => settings.unpin(slug, &pin, cx),
             false => settings.pin(slug, pin, None, &slugs, cx),
@@ -460,8 +508,8 @@ impl Pins {
         {
             return;
         }
+        let slugs = self.slugs(cx);
         let session = self.session.read(cx);
-        let slugs = session.active_slugs();
         let held = self.settings.read(cx).pinned(&slugs);
         let known = |pin: &Pin| held.iter().any(|known| known.same(pin));
         let arrived: Vec<_> = now
@@ -491,10 +539,59 @@ impl Pins {
     }
 }
 
+/// A station's pin named and pictured as the station list has it, or as it played before any
+/// song was laid over it, since a pin taken from the player carries the song the station played
+/// then. Any other pin comes back as it was.
+fn listed_station(pin: Pin, cx: &App) -> Pin {
+    if pin.kind != PinKind::Station {
+        return pin;
+    }
+    let sonora = crate::Sonora::global(cx);
+    let track = Track {
+        id: Some(TrackId::from(pin.id.as_str())),
+        ..Track::default()
+    };
+    let listed = sonora
+        .radio_stations
+        .read(cx)
+        .of(&track)
+        .map(|listed| listed.station.track());
+    listed
+        .or_else(|| sonora.playback.read(cx).bare_station(&pin.id))
+        .and_then(|station| station_pin(&station))
+        .map(|bare| bare.origin(pin.origin.clone()))
+        .unwrap_or(pin)
+}
+
+/// The pin of a radio station's track, or `None` for any other track.
+pub fn station_pin(track: &Track) -> Option<Pin> {
+    let id = track.id.as_ref().filter(|id| id.is_station())?.to_string();
+    Some(Pin::new(PinKind::Station, id, track.name.clone()).cover(track.cover.clone()))
+}
+
+/// Brings a stored pin's title and cover up to date with the library row it stands for, so a
+/// cover changed since it was pinned shows. A pin the library does not list, such as a station
+/// or a row not loaded yet, keeps what was stored. So does a row with no title, or with no cover
+/// unless it is a local playlist, since a streaming playlist has none until its mosaic is drawn
+/// while a local one with no cover-bearing track left truly has none.
+fn refresh(pin: &mut Pin, shelved: &[Pin]) {
+    let Some(live) = shelved.iter().find(|live| live.same(pin)) else {
+        return;
+    };
+    if !live.title.is_empty() {
+        pin.title.clone_from(&live.title);
+    }
+    let local_playlist = pin.kind == PinKind::Playlist && music::is_local_id(&pin.id);
+    if live.cover.is_some() || local_playlist {
+        pin.cover.clone_from(&live.cover);
+    }
+}
+
 /// The page a pin's toast links its name to.
 fn target(pin: &Pin) -> Option<Target> {
     let id = pin.id.clone().into();
     Some(match pin.kind {
+        PinKind::Liked | PinKind::Station => return None,
         PinKind::Playlist => Target::Playlist(id),
         PinKind::Album => Target::Album(id),
         PinKind::Artist => Target::Artist(id),
@@ -504,10 +601,12 @@ fn target(pin: &Pin) -> Option<Target> {
 
 fn rank(kind: PinKind) -> u8 {
     match kind {
-        PinKind::Playlist => 0,
-        PinKind::Album => 1,
-        PinKind::Artist => 2,
-        PinKind::Song => 3,
+        PinKind::Liked => 0,
+        PinKind::Playlist => 1,
+        PinKind::Album => 2,
+        PinKind::Artist => 3,
+        PinKind::Song => 4,
+        PinKind::Station => 5,
     }
 }
 
@@ -515,6 +614,7 @@ fn rank(kind: PinKind) -> u8 {
 /// such as a folder or a podcast.
 fn pin_of(item: &PinTarget) -> Option<Pin> {
     let kind = match item.kind {
+        PinTargetKind::LikedSongs => return Some(Pin::liked().cover(item.cover.clone())),
         PinTargetKind::Playlist => PinKind::Playlist,
         PinTargetKind::Album => PinKind::Album,
         PinTargetKind::Artist => PinKind::Artist,
@@ -525,13 +625,14 @@ fn pin_of(item: &PinTarget) -> Option<Pin> {
     Some(Pin::new(kind, id, item.name.clone()).cover(item.cover.clone()))
 }
 
-/// The provider's kind for a pin, or `None` for a song, which no provider pins.
+/// The provider's kind for a pin, or `None` for a song or a station, which no provider pins.
 fn target_kind(kind: PinKind) -> Option<PinTargetKind> {
     match kind {
         PinKind::Playlist => Some(PinTargetKind::Playlist),
         PinKind::Album => Some(PinTargetKind::Album),
         PinKind::Artist => Some(PinTargetKind::Artist),
-        PinKind::Song => None,
+        PinKind::Liked => Some(PinTargetKind::LikedSongs),
+        PinKind::Song | PinKind::Station => None,
     }
 }
 

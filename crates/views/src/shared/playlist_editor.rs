@@ -1,13 +1,13 @@
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, FocusHandle, Global, PathPromptOptions, Render, SharedString, Task,
+    App, Context, Div, Entity, FocusHandle, Global, PathPromptOptions, Render, SharedString, Task,
     Window, div,
 };
 use i18n::t;
-use music::Playlist;
+use music::{Playlist, TrackId};
 use state::{Addition, CoverEdit, Leaving, Outcome, Shelf, Sonora, Toasts, cover_problem};
-use ui::{ActiveTheme as _, Artwork, Button, Modal};
-use ui::{Dismiss, FORM_CONTEXT, Input, Submit};
+use ui::{ActiveTheme as _, Artwork, Button, Modal, PinKind, TabBar};
+use ui::{Dismiss, FORM_CONTEXT, Field, Form, Input, Submit};
 
 #[derive(Clone)]
 pub(crate) enum Edit {
@@ -20,7 +20,7 @@ pub(crate) enum Edit {
     Delete(Playlist),
     Again {
         playlist: Playlist,
-        track: String,
+        track: TrackId,
         leaving: Option<Leaving>,
     },
 }
@@ -120,6 +120,13 @@ impl PlaylistEditor {
         }));
     }
 
+    fn choose_shelf(&mut self, chosen: Shelf, cx: &mut Context<Self>) {
+        if let Some(Edit::Create { shelf, .. }) = &mut self.edit {
+            *shelf = chosen;
+            cx.notify();
+        }
+    }
+
     fn remove_cover(&mut self, cx: &mut Context<Self>) {
         self.cover = CoverEdit::Remove;
         cx.notify();
@@ -189,6 +196,94 @@ fn plain(edit: &Edit) -> bool {
 impl PlaylistEditor {
     /// The cover preview with its buttons beside the name field. The cover buttons show only
     /// where the provider takes a cover.
+    /// The playlist's name as a form of one field. Enter and Escape go on to the dialog around it.
+    fn name_form(&self, cx: &App) -> Form {
+        Form::new("playlist-name-form").field(Field::new(&self.name, cx))
+    }
+
+    /// Where a blank new playlist goes, the streaming account or the local files. It shows only
+    /// while both are there to take one, since songs already picked decide it for themselves.
+    fn shelves(&self, edit: &Edit, cx: &mut Context<Self>) -> Option<Div> {
+        let Edit::Create { addition, shelf } = edit else {
+            return None;
+        };
+        let session = Sonora::global(cx).session.read(cx);
+        let provider = session
+            .provider_name()
+            .filter(|_| session.authenticated())?;
+        if !addition.is_empty() || session.local_paths().is_empty() {
+            return None;
+        }
+        let chosen = *shelf;
+        let options = [
+            (
+                "playlist-shelf-streaming",
+                SharedString::from(provider),
+                Shelf::Streaming,
+            ),
+            (
+                "playlist-shelf-local",
+                t!("common-local-files"),
+                Shelf::Local,
+            ),
+        ];
+        let bar = TabBar::new("playlist-shelf")
+            .name(t!("playlist-create-shelf"))
+            .flex_none()
+            .items(options.map(|(id, label, option)| {
+                Button::new(id)
+                    .label(label)
+                    .small()
+                    .ghost()
+                    .selected(option == chosen)
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose_shelf(option, cx)))
+            }));
+        // The modal sets each child in a block that would stretch the bar to its full width.
+        Some(div().flex().child(bar))
+    }
+
+    /// The other ways to start a blank new playlist, from a playlist file or from a folder of
+    /// music. Both land on the local shelf, so they show only once a music folder is there. They
+    /// take a row of their own that wraps, so a long translation never squeezes the title.
+    fn imports(&self, edit: &Edit, cx: &mut Context<Self>) -> Option<Div> {
+        let Edit::Create { addition, .. } = edit else {
+            return None;
+        };
+        let configured = !Sonora::global(cx).session.read(cx).local_paths().is_empty();
+        if !addition.is_empty() || !configured {
+            return None;
+        }
+        let import = |id: &'static str, icon: &'static str, label, run: fn(&mut App)| {
+            Button::new(id)
+                .outline()
+                .small()
+                .icon(icon)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close(window, cx);
+                    run(cx);
+                }))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(import(
+                    "import-playlist",
+                    "icons/file-music.svg",
+                    t!("menu-import-playlist"),
+                    crate::shared::local::import_playlist,
+                ))
+                .child(import(
+                    "playlist-from-folder",
+                    "icons/folder-open.svg",
+                    t!("menu-playlist-from-folder"),
+                    crate::shared::local::playlist_from_folder,
+                )),
+        )
+    }
+
     fn details(&self, playlist: &Playlist, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let covers = Sonora::global(cx)
@@ -204,7 +299,7 @@ impl PlaylistEditor {
                 Artwork::new(self.preview(playlist, cx))
                     .size(theme.metrics.cover)
                     .corner_radius(theme.radius)
-                    .fallback("icons/list-music.svg")
+                    .fallback(PinKind::Playlist.icon())
                     .flex_none(),
             )
             .child(
@@ -214,9 +309,7 @@ impl PlaylistEditor {
                     .flex_1()
                     .min_w_0()
                     .gap_2()
-                    // The field grows along its parent's main axis, so a row keeps it from
-                    // filling the column down to the cover's height.
-                    .child(div().flex().child(self.name.clone()))
+                    .child(self.name_form(cx))
                     .when(covers, |column| {
                         column.child(
                             div()
@@ -266,8 +359,10 @@ impl Render for PlaylistEditor {
             Edit::Delete(_) => t!("playlist-delete-title"),
             Edit::Again { .. } => t!("playlist-again-title"),
         };
+        let shelves = self.shelves(&edit, cx);
+        let imports = self.imports(&edit, cx);
         let detail = match &edit {
-            Edit::Delete(playlist) => Some(t!("playlist-delete-confirm", name = &playlist.name)),
+            Edit::Delete(playlist) => Some(t!("confirm-delete-named", name = &playlist.name)),
             Edit::Again { playlist, .. } => {
                 Some(t!("playlist-again-confirm", name = &playlist.name))
             }
@@ -291,11 +386,13 @@ impl Render for PlaylistEditor {
                 Modal::new("playlist-editor", title)
                     .w(theme.metrics.cover * 2.8)
                     .when_some(detail, Modal::detail)
+                    .when_some(shelves, Modal::child)
                     .map(|modal| match &edit {
                         Edit::Details(playlist) => modal.child(self.details(playlist, cx)),
                         _ if asking => modal,
-                        _ => modal.child(self.name.clone()),
+                        _ => modal.child(self.name_form(cx)),
                     })
+                    .when_some(imports, Modal::child)
                     .action(
                         Button::new("cancel-playlist-edit")
                             .ghost()

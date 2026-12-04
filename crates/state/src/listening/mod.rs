@@ -7,11 +7,11 @@ mod link;
 mod server;
 mod wire;
 
-use std::collections::VecDeque;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use gpui::{App, Context, Entity, Task};
-use music::Track;
+use music::{Track, TrackId};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 pub use wire::Member;
@@ -26,10 +26,19 @@ use wire::{Reason, Reply, Request, Shared, VERSION};
 pub const CODE_LENGTH: usize = 6;
 /// How many upcoming tracks are shared. The server keeps no more than this either.
 const UPCOMING: usize = 100;
+/// How many of the collection's upcoming tracks are shared after the ones queued by hand. The
+/// rest follow as playback reaches them, so starting a song from a big library does not hand the
+/// session all of it.
+const WINDOW: usize = 20;
 /// How far playback here may stray from the session's before it is moved back in step.
-const DRIFT: Duration = Duration::from_millis(2500);
-/// How far it may stray when the session pauses or resumes, which is when a seek goes unheard.
-const NUDGE: Duration = Duration::from_millis(400);
+const DRIFT: Duration = Duration::from_millis(250);
+/// How far it may stray when the session pauses or resumes, or a track here has just loaded,
+/// which is when a seek goes unheard or nearly so.
+const NUDGE: Duration = Duration::from_millis(80);
+/// How near its end the track here may be for the session's move to the next one to wait for
+/// it to play out here, rather than cut it short with a load. It is also how long that wait may
+/// last.
+const LATE: Duration = Duration::from_secs(5);
 /// How often playback here is compared with the session's.
 const CHECK: Duration = Duration::from_secs(2);
 /// How many readings of the server's clock are kept. The one that took the shortest round trip
@@ -70,9 +79,10 @@ impl Room {
 /// here can be told apart from one the session made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Mark {
-    track: Option<String>,
+    track: Option<TrackId>,
     playing: bool,
-    upcoming: Vec<String>,
+    /// The shared upcoming tracks, and whether each was queued by hand.
+    upcoming: Vec<(TrackId, bool)>,
 }
 
 /// The listener's Sonora Session: the link to the server, the room it reports, and the work of
@@ -97,6 +107,15 @@ pub struct Listening {
     baseline: Option<Mark>,
     /// `Playback::seeks` when playback was last shared or brought in step.
     seeks: u64,
+    /// `Playback::ends` then, so a track playing out is told apart from the listener moving on.
+    ends: u64,
+    /// Whether a track this app moved the session to is loading. The session hears it as paused
+    /// until it plays here, and then where it is heard from.
+    starting: bool,
+    /// Whether playback was loading when last looked at, so a load finishing is noticed.
+    loading: bool,
+    /// Since when the session's next track waits for the one here to play out.
+    deferred: Option<Instant>,
     /// The last state this app sent, and the last of its own the server echoed. States from
     /// others that arrive in between are older than one of ours and are passed over.
     sent: u64,
@@ -111,6 +130,12 @@ pub struct Listening {
     http: reqwest::Client,
     /// The health check of a server the listener asked to save.
     saving: Option<Task<()>>,
+    /// This app's own copies of session tracks from a provider whose artwork is private, read by
+    /// id so their covers load with this account. `None` marks a track that could not be read.
+    own: HashMap<TrackId, Option<Track>>,
+    /// The read of those copies under way. Only a current track still being read holds
+    /// playback back, and the queue picks up the rest as they arrive.
+    reading: Option<Task<()>>,
     /// Whether the last save was turned down. It stays so until a save goes through.
     rejected: bool,
 }
@@ -124,7 +149,11 @@ impl Listening {
         io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&playback, |this, _, cx| this.publish(cx))
+        cx.observe(&playback, |this, _, cx| this.on_playback(cx))
+            .detach();
+        // the session hears the position and is kept in step with it
+        let ticks = playback.read(cx).ticks().clone();
+        cx.observe(&ticks, |this, _, cx| this.on_playback(cx))
             .detach();
         cx.observe(&queue, |this, _, cx| this.publish(cx)).detach();
         cx.subscribe(&session, |this, _, event, cx| this.on_session(event, cx))
@@ -144,6 +173,10 @@ impl Listening {
             waiting: None,
             baseline: None,
             seeks: 0,
+            ends: 0,
+            starting: false,
+            loading: false,
+            deferred: None,
             sent: 0,
             echoed: 0,
             clock: VecDeque::new(),
@@ -151,9 +184,11 @@ impl Listening {
             code_shown: false,
             join_shown: false,
             settings,
-            http: reqwest::Client::new(),
+            http: music::tls::client(),
             saving: None,
             rejected: false,
+            own: HashMap::new(),
+            reading: None,
         }
     }
 
@@ -269,12 +304,15 @@ impl Listening {
         cx.notify();
     }
 
-    /// The listener's name and picture, as the others in the session see them.
+    /// The listener's name and picture, as the others in the session see them. A self-hosted
+    /// server's picture url carries its credentials, so it is left out.
     fn me(&self, cx: &App) -> (String, Option<String>) {
-        match self.session.read(cx).state() {
-            SessionState::SignedIn(profile) => {
-                (profile.display_name.clone(), profile.avatar.clone())
-            }
+        let session = self.session.read(cx);
+        match session.state() {
+            SessionState::SignedIn(profile) => (
+                profile.display_name.clone(),
+                profile.avatar.clone().filter(|_| session.public_art()),
+            ),
             _ => (String::new(), None),
         }
     }
@@ -434,6 +472,8 @@ impl Listening {
                 self.baseline = None;
                 self.shared = state.clone();
                 self.seeks = self.playback.read(cx).seeks();
+                self.ends = self.playback.read(cx).ends();
+                self.starting = false;
                 self.follow_provider(cx);
                 match state.filter(|state| state.track.is_some()) {
                     Some(state) => {
@@ -504,7 +544,7 @@ impl Listening {
                     .session
                     .read(cx)
                     .account(&slug)
-                    .map_or(slug.clone(), |(name, _)| name.to_owned());
+                    .map_or_else(|| slug.clone(), |(name, _)| name.to_owned());
                 return Toasts::about(Outcome::Failed, "toast-session-provider", name, cx);
             }
             Reason::Busy | Reason::Version | Reason::Invalid | Reason::Unknown => {
@@ -559,8 +599,26 @@ impl Listening {
         self.waiting = None;
         self.baseline = None;
         self.checking = None;
+        self.starting = false;
+        self.deferred = None;
         self.code_shown = false;
+        self.own.clear();
+        self.reading = None;
         cx.notify();
+    }
+
+    /// Follows playback here: a state waiting for its track to come up, a change to share, and a
+    /// track that just loaded, which is brought in step while a seek still costs nothing heard.
+    fn on_playback(&mut self, cx: &mut Context<Self>) {
+        let loading = self.playback.read(cx).is_loading();
+        let loaded = std::mem::replace(&mut self.loading, loading) && !loading;
+        if self.waiting.is_some() {
+            self.catch_up(cx);
+        }
+        self.publish(cx);
+        if loaded {
+            self.realign(NUDGE, cx);
+        }
     }
 
     /// Leaves the session when the listener signs out or moves to another provider than the
@@ -573,7 +631,16 @@ impl Listening {
         let ours = session.provider_slug() == Some(provider.as_str());
         let gone = !session.is_pending() && (!ours || session.client().is_none());
         match event {
-            SessionEvent::SignedIn | SessionEvent::Reconnected if ours => self.catch_up(cx),
+            SessionEvent::SignedIn if ours => {
+                // copies read by the account signed in before must not show under this one
+                self.own.clear();
+                self.reading = None;
+                if let Some(shared) = self.shared.clone() {
+                    self.read_own(&shared, cx);
+                }
+                self.catch_up(cx);
+            }
+            SessionEvent::Reconnected if ours => self.catch_up(cx),
             _ if gone => self.leave(cx),
             _ => {}
         }
@@ -611,7 +678,102 @@ impl Listening {
         let Some(state) = self.waiting.take() else {
             return;
         };
+        self.read_own(&state, cx);
+        // a track that plays here already, as one this app started does, needs no copy first
+        let current = state.track.as_ref().and_then(|track| track.id.as_ref());
+        let here = self
+            .queue
+            .read(cx)
+            .current()
+            .and_then(|track| track.id.clone());
+        if current.is_some_and(|id| here.as_ref() != Some(id) && self.unread(id, cx)) {
+            self.waiting = Some(state);
+            return;
+        }
+        let private = !self.session.read(cx).public_art();
+        let state = self.with_own(state, private);
         self.apply(state, cx);
+    }
+
+    /// Whether this app still needs its own copy of track `id`. Only a provider whose artwork
+    /// is private needs one, since the session never carries such a cover. A radio station is
+    /// no provider's, so there is nothing to read.
+    fn unread(&self, id: &TrackId, cx: &App) -> bool {
+        !id.plays_locally() && !self.own.contains_key(id) && !self.session.read(cx).public_art()
+    }
+
+    /// Reads the tracks of `state` this app has no copy of with its own account, unless a read
+    /// is under way. Once read, they replace the session's copies in the queue and playback is
+    /// brought in step. A track that cannot be read is remembered as such, so it is not asked
+    /// for again.
+    fn read_own(&mut self, state: &Shared, cx: &mut Context<Self>) {
+        if self.reading.is_some() {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let asked: Vec<TrackId> = state
+            .track
+            .iter()
+            .chain(&state.upcoming)
+            .filter_map(|track| track.id.clone())
+            .filter(|id| self.unread(id, cx) && seen.insert(id.clone()))
+            .collect();
+        if asked.is_empty() {
+            return;
+        }
+        let Some(client) = self.session.read(cx).client() else {
+            return;
+        };
+        let ids: Vec<String> = asked.iter().map(TrackId::to_string).collect();
+        self.reading = Some(self.io.load(
+            async move { client.tracks_by_id(&ids).await },
+            move |this: &mut Self, read, cx| {
+                this.reading = None;
+                let mut read = read.unwrap_or_else(|error| {
+                    log::warn!("listening: cannot read the session's tracks: {error:#}");
+                    HashMap::new()
+                });
+                for id in asked {
+                    let track = read.remove(&id.to_string());
+                    this.own.insert(id, track);
+                }
+                let own = &this.own;
+                this.queue.update(cx, |queue, cx| {
+                    queue.refresh(|id| own.get(id).and_then(Option::as_ref), cx)
+                });
+                // playback keeps a copy of its track, which may have moved on to one just read
+                let playing = this
+                    .playback
+                    .read(cx)
+                    .track()
+                    .and_then(|track| track.id.clone());
+                if let Some(Some(copy)) = playing.and_then(|id| this.own.get(&id)).cloned() {
+                    this.playback
+                        .update(cx, |playback, cx| playback.refresh_track(&copy, cx));
+                }
+                if let Some(shared) = this.shared.clone() {
+                    this.read_own(&shared, cx);
+                }
+                this.catch_up(cx);
+            },
+            cx,
+        ));
+    }
+
+    /// `state` with this app's own copy of each track it read. When the provider's artwork is
+    /// `private`, any other track shows no cover rather than whatever url another member sent.
+    fn with_own(&self, mut state: Shared, private: bool) -> Shared {
+        let own = |track: Track| match track.id.as_ref().and_then(|id| self.own.get(id)) {
+            Some(Some(copy)) => copy.clone(),
+            _ if private => Track {
+                cover: None,
+                ..track
+            },
+            _ => track,
+        };
+        state.track = state.track.map(own);
+        state.upcoming = state.upcoming.into_iter().map(own).collect();
+        state
     }
 
     /// Plays what `state` says, from where the session is now. Only what differs is touched, so
@@ -623,28 +785,34 @@ impl Listening {
         let Some(id) = track.id.clone() else {
             return;
         };
+        if state.playing && self.finishing(&id, cx) {
+            self.waiting = Some(state);
+            return;
+        }
+        self.deferred = None;
         let at = self.expected(&state);
         let queue = self.queue.clone();
         let current = queue.read(cx).current().and_then(|track| track.id.clone());
-        let upcoming = ids(&state.upcoming);
-        let shown = ids(queue.read(cx).chosen_upcoming());
-        let Shared {
-            upcoming: next,
-            playing,
-            ..
-        } = state;
+        let next = state.upcoming_marked();
+        let upcoming = ids(&next);
+        let shown = ids(&shared_upcoming(queue.read(cx)));
+        let playing = state.playing;
         self.playback.update(cx, |playback, cx| {
             playback.locally(cx, |playback, cx| {
-                if current.as_deref() != Some(id.as_str()) {
+                if current.as_ref() != Some(&id) {
                     log::info!("listening: playing {id} from {at:?} for the session");
                     if queue.read(cx).shuffle() {
                         queue.update(cx, |queue, cx| queue.set_shuffle(false, cx));
                     }
-                    let tracks: Vec<Track> = std::iter::once(track).chain(next).collect();
-                    playback.start_at(tracks, 0, None, at, cx);
+                    // a track this queue already has is moved on to, so the rest of it stays
+                    match queue.read(cx).upcoming_index(&id) {
+                        Some(index) => playback.play_upcoming_at(index, at, cx),
+                        None => playback.start_at(vec![track], 0, None, at, cx),
+                    }
                     if !playing {
                         playback.pause(cx);
                     }
+                    queue.update(cx, |queue, cx| queue.share_upcoming(next, cx));
                     return;
                 }
                 if upcoming != shown {
@@ -668,6 +836,29 @@ impl Listening {
         });
         self.baseline = Some(self.mark(cx));
         self.seeks = self.playback.read(cx).seeks();
+        self.ends = self.playback.read(cx).ends();
+        self.starting = false;
+    }
+
+    /// Whether the session has moved on to `id` while the track before it still plays out here,
+    /// so it is left to end on its own, the way it does gaplessly, rather than cut short by a
+    /// load. That waits no longer than `LATE`, in case the track here has stalled.
+    fn finishing(&mut self, id: &TrackId, cx: &App) -> bool {
+        let queue = self.queue.read(cx);
+        let playback = self.playback.read(cx);
+        let next = queue
+            .chosen_upcoming()
+            .next()
+            .and_then(|track| track.id.as_ref());
+        let Some(total) = queue.current().map(|track| track.duration) else {
+            return false;
+        };
+        let near = !total.is_zero() && total.saturating_sub(playback.live_position()) < LATE;
+        if next != Some(id) || !near || !playback.wants_playing() || playback.is_loading() {
+            return false;
+        }
+        let since = *self.deferred.get_or_insert_with(Instant::now);
+        since.elapsed() < LATE
     }
 
     /// Tells the session what plays here when the listener changed it: another track, play or
@@ -676,22 +867,49 @@ impl Listening {
         if self.room.is_none() || self.asking || self.waiting.is_some() || !self.ready(cx) {
             return;
         }
-        let Some(link) = &self.link else {
+        if self.link.is_none() {
             return;
-        };
+        }
         let mark = self.mark(cx);
-        let seeks = self.playback.read(cx).seeks();
-        if self.baseline.as_ref() == Some(&mark) && seeks == self.seeks {
+        let playback = self.playback.read(cx);
+        let (seeks, ends, loading) = (playback.seeks(), playback.ends(), playback.is_loading());
+        let hosting = self.room.as_ref().is_some_and(Room::hosting);
+        // a track playing out moves every member on by itself, and the host says where that
+        // landed, so the members do not each pull the others to their own idea of it
+        let ended = ends != self.ends;
+        if ended && !hosting {
+            if !loading {
+                self.baseline = Some(mark);
+                self.seeks = seeks;
+                self.ends = ends;
+            }
+            return;
+        }
+        let started = self.starting && !loading;
+        let same = self.baseline.as_ref() == Some(&mark) && seeks == self.seeks;
+        // the next track is heard only once it loads, and that is the moment worth sharing
+        if (same && !ended && !started) || (ended && loading) {
             return;
         }
         let reason = match &self.baseline {
+            _ if started => "load",
+            _ if ended => "end",
             None => "first state",
             Some(baseline) if baseline.track != mark.track => "track",
             Some(baseline) if baseline.playing != mark.playing => "play or pause",
             Some(baseline) if baseline.upcoming != mark.upcoming => "queue",
             Some(_) => "seek",
         };
-        let state = self.snapshot(cx);
+        let mut state = self.snapshot(cx);
+        // nothing plays while the track loads here, so the others load it paused and play once
+        // this app says it does
+        self.starting = loading && state.playing;
+        state.playing &= !loading;
+        // the server stamps the state as it arrives, by when the track has moved on that far
+        let lead = match state.playing {
+            true => self.one_way(),
+            false => 0,
+        };
         self.sent += 1;
         log::debug!(
             "listening: sharing {:?} for its {reason}, playing {}, at {} ms",
@@ -699,16 +917,22 @@ impl Listening {
             state.playing,
             state.position
         );
-        link.send(Request::State {
-            state: Box::new(state.clone()),
-            seq: self.sent,
-        });
+        if let Some(link) = &self.link {
+            link.send(Request::State {
+                state: Box::new(Shared {
+                    position: state.position + lead,
+                    ..state.clone()
+                }),
+                seq: self.sent,
+            });
+        }
         self.shared = Some(Shared {
             at: self.server_now(),
             ..state
         });
         self.baseline = Some(mark);
         self.seeks = seeks;
+        self.ends = ends;
     }
 
     fn mark(&self, cx: &App) -> Mark {
@@ -717,9 +941,9 @@ impl Listening {
             track: queue
                 .current()
                 .and_then(|track| track.id.clone())
-                .filter(|id| !music::is_local_id(id)),
+                .filter(|id| !id.is_local()),
             playing: self.playback.read(cx).wants_playing(),
-            upcoming: ids(queue.chosen_upcoming()),
+            upcoming: ids(&shared_upcoming(queue)),
         }
     }
 
@@ -727,13 +951,23 @@ impl Listening {
     fn snapshot(&self, cx: &App) -> Shared {
         let queue = self.queue.read(cx);
         let playback = self.playback.read(cx);
+        let public_art = self.session.read(cx).public_art();
+        let (upcoming, queued) = shared_upcoming(queue)
+            .into_iter()
+            .unzip::<_, _, Vec<_>, Vec<_>>();
         Shared {
-            track: queue.current().filter(|track| shareable(track)).cloned(),
-            upcoming: queue
-                .chosen_upcoming()
+            track: queue
+                .current()
                 .filter(|track| shareable(track))
-                .take(UPCOMING)
-                .cloned()
+                .map(|track| outgoing(track, public_art)),
+            upcoming: upcoming
+                .iter()
+                .map(|track| outgoing(track, public_art))
+                .collect(),
+            queued: queued
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, queued)| queued.then_some(index))
                 .collect(),
             playing: playback.wants_playing(),
             position: playback.live_position().as_millis() as u64,
@@ -741,42 +975,53 @@ impl Listening {
         }
     }
 
+    /// Compares playback here with the session's every `CHECK`. A state held back for the track
+    /// here to play out is tried again first, so a track that stalled and stopped notifying
+    /// cannot hold it past `LATE`.
     fn check_every(&self, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(CHECK).await;
-                if this.update(cx, |this, cx| this.check(cx)).is_err() {
+                let alive = this.update(cx, |this, cx| match this.waiting.is_some() {
+                    true => this.catch_up(cx),
+                    false => this.realign(DRIFT, cx),
+                });
+                if alive.is_err() {
                     break;
                 }
             }
         })
     }
 
-    /// Moves playback back in step with the session when it strayed, as after a stall while the
-    /// track buffered here.
-    fn check(&mut self, cx: &mut Context<Self>) {
+    /// Moves playback back in step with the session when it strayed further than `tolerance`, as
+    /// after a stall while the track buffered here.
+    fn realign(&mut self, tolerance: Duration, cx: &mut Context<Self>) {
         if self.asking || self.waiting.is_some() || !self.ready(cx) {
             return;
         }
         let Some(state) = &self.shared else {
             return;
         };
-        let Some(id) = state.track.as_ref().and_then(|track| track.id.as_deref()) else {
+        let Some(id) = state.track.as_ref().and_then(|track| track.id.as_ref()) else {
             return;
         };
         let current = self
             .queue
             .read(cx)
             .current()
-            .and_then(|track| track.id.as_deref());
+            .and_then(|track| track.id.as_ref());
         let playback = self.playback.read(cx);
         if current != Some(id) || playback.is_loading() || playback.wants_playing() != state.playing
         {
             return;
         }
+        // a session state from before its track played out says nothing of where it is now
+        if self.past_end(state) {
+            return;
+        }
         let at = self.expected(state);
         let drift = apart(playback.live_position(), at);
-        if drift <= DRIFT {
+        if drift <= tolerance {
             return;
         }
         log::info!("listening: {drift:?} out of step, seeking to {at:?}");
@@ -788,15 +1033,34 @@ impl Listening {
 
     /// Where the session's track is now, going by when the server took `state`.
     fn expected(&self, state: &Shared) -> Duration {
-        let mut at = state.position;
-        if state.playing {
-            at += self.server_now().saturating_sub(state.at);
-        }
-        let at = Duration::from_millis(at);
+        let at = self.unclamped(state);
         match state.track.as_ref().map(|track| track.duration) {
             Some(total) if !total.is_zero() => at.min(total),
             _ => at,
         }
+    }
+
+    fn unclamped(&self, state: &Shared) -> Duration {
+        let mut at = state.position;
+        if state.playing {
+            at += self.server_now().saturating_sub(state.at);
+        }
+        Duration::from_millis(at)
+    }
+
+    /// Whether `state`'s track would have played out by now, so the session has moved past it.
+    fn past_end(&self, state: &Shared) -> bool {
+        state
+            .track
+            .as_ref()
+            .map(|track| track.duration)
+            .is_some_and(|total| !total.is_zero() && self.unclamped(state) >= total)
+    }
+
+    /// Half the round trip of the clock reading that is trusted: how long a message takes to
+    /// reach the server, in milliseconds.
+    fn one_way(&self) -> u64 {
+        self.clock.iter().map(|(trip, _)| *trip).min().unwrap_or(0) / 2
     }
 
     /// Notes a reading of the server's clock taken by a ping sent at `t`.
@@ -823,19 +1087,45 @@ impl Listening {
 
 /// Whether a track means anything to the other members, which a file on this disk does not.
 fn shareable(track: &Track) -> bool {
-    track
-        .id
-        .as_deref()
-        .is_some_and(|id| !music::is_local_id(id))
+    track.id.as_ref().is_some_and(|id| !id.is_local())
 }
 
-/// The ids of the shareable tracks among the first `UPCOMING` of `tracks`.
-fn ids<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> Vec<String> {
-    tracks
-        .into_iter()
-        .filter(|track| shareable(track))
+/// What the session is told of `track`: the fields that let the other members find and show it,
+/// so a field added to `Track` later never reaches the server unseen. The cover goes only when
+/// it is public, since a self-hosted server's carries the credentials that fetch it.
+fn outgoing(track: &Track, public_art: bool) -> Track {
+    Track {
+        id: track.id.clone(),
+        name: track.name.clone(),
+        playable: track.playable,
+        artists: track.artists.clone(),
+        artist_refs: track.artist_refs.clone(),
+        album: track.album.clone(),
+        album_artist: track.album_artist.clone(),
+        album_id: track.album_id.clone(),
+        cover: track.cover.clone().filter(|_| public_art),
+        duration: track.duration,
+        explicit: track.explicit,
+        isrc: track.isrc.clone(),
+        ..Track::default()
+    }
+}
+
+/// The upcoming tracks of `queue` a session sees: those queued by hand and the next `WINDOW` of
+/// the collection's, no more than `UPCOMING` in all, each with whether it was queued by hand.
+fn shared_upcoming(queue: &Queue) -> Vec<(Track, bool)> {
+    queue
+        .shared_upcoming(WINDOW)
         .take(UPCOMING)
-        .filter_map(|track| track.id.clone())
+        .map(|(track, queued)| (track.clone(), queued))
+        .collect()
+}
+
+/// The ids of `tracks`, and whether each was queued by hand.
+fn ids(tracks: &[(Track, bool)]) -> Vec<(TrackId, bool)> {
+    tracks
+        .iter()
+        .filter_map(|(track, queued)| Some((track.id.clone()?, *queued)))
         .collect()
 }
 

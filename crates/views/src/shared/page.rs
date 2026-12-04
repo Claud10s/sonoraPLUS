@@ -1,12 +1,21 @@
 use std::collections::HashMap;
 
-use gpui::{App, Entity, Pixels, ScrollHandle, Window, px};
+use gpui::prelude::*;
+use gpui::{App, Div, Entity, Pixels, Window, div, px};
 
 use state::{AppSettings, FilterValue, Playback};
-use ui::{Filter, FilterChange, Listing, TableState, Viewport, quantize, scrolled};
+use ui::ActiveTheme as _;
+use ui::{
+    Filter, FilterChange, Listing, Scrollbar, Table, TableSource, TableState, Viewport, scrolled,
+};
 
+use crate::chrome::Chrome;
 use crate::shared::cells;
 use crate::shared::tracks::{self, TrackSource};
+
+/// The width of the border around a framed table, which starts its rows this much lower than
+/// the box the page measures the scroll from.
+const TABLE_BORDER: Pixels = px(1.);
 
 pub(crate) fn store(
     settings: &Entity<AppSettings>,
@@ -130,7 +139,7 @@ pub(crate) fn play_or_toggle(
         return;
     };
     let current = playback.read(cx).track();
-    let same = current.and_then(|track| track.id.as_deref()) == track.id.as_deref();
+    let same = current.and_then(|track| track.id.as_ref()) == track.id.as_ref();
     match same {
         true => playback.update(cx, |playback, cx| playback.toggle_play(cx)),
         false => play(table, playback, display, cx),
@@ -152,13 +161,68 @@ pub(crate) fn resize(
     table.set_width(next, cx);
 }
 
-pub(crate) fn viewport(scroll: &ScrollHandle, inset: Pixels, window: &Window) -> Viewport {
-    quantize(scroll, window);
+/// Whether a table that fills the page stands framed instead, inset with rounded corners and a
+/// border like the artist page's. It does once the content area outgrows `metrics.page` and the
+/// page stands centred.
+pub(crate) fn framed(window: &Window, cx: &App) -> bool {
+    Chrome::margin(window, cx) > Pixels::ZERO
+}
+
+/// The width of a table that fills the page. Once the table is `framed` it leaves room for the
+/// frame's inset and border.
+pub(crate) fn bleed_width(window: &Window, cx: &App) -> Pixels {
+    let reserved = match framed(window, cx) {
+        true => reserved(cx.theme().metrics.inset),
+        false => Pixels::ZERO,
+    };
+    cells::content_width(window, reserved, cx)
+}
+
+/// Wraps a table that fills the page and draws the frame around it when `framed` is true. The
+/// table's width has to come from `bleed_width` so its rows match the frame.
+pub(crate) fn bleed<S: TableSource>(table: Table<S>, framed: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .when(framed, |this| this.px(theme.metrics.inset))
+        .child(match framed {
+            true => table
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border),
+            // Unframed, the head sticks to the top of the page, so it rounds with the page.
+            false => table.stuck_corners(crate::chrome::inner_corners(cx)),
+        })
+}
+
+/// How far below the top of a page holding a full-page table its scrollbar starts, which is
+/// under the table's head that sticks to the top of the page as it scrolls.
+pub(crate) fn below_head(window: &Window, cx: &App) -> Pixels {
+    ui::snapped(cx.theme().metrics.header, window).max(Chrome::sheet_corners(cx).top_right)
+}
+
+/// Moves a viewport measured from a framed table's outer edge onto its rows, past the border.
+pub(crate) fn past_border(viewport: Viewport) -> Viewport {
+    Viewport {
+        top: (viewport.top - TABLE_BORDER).max(Pixels::ZERO),
+        ..viewport
+    }
+}
+
+/// The viewport of a table below the page hero, with the band the player bar covers marked.
+pub(crate) fn viewport(
+    scrollbar: &Entity<Scrollbar>,
+    inset: Pixels,
+    window: &Window,
+    cx: &App,
+) -> Viewport {
+    let scrollbar = scrollbar.read(cx);
+    scrollbar.quantize(window);
+    let scroll = scrollbar.scroll();
     let hero = scroll
         .bounds_for_item(0)
         .map(|bounds| bounds.size.height)
         .unwrap_or_default();
     let visible = scroll.bounds().size.height;
 
-    Viewport::measured(scrolled(scroll) - inset - hero, visible, window)
+    Viewport::measured(scrolled(scroll) - inset - hero, visible, window).covered(Chrome::bottom(cx))
 }

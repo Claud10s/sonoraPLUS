@@ -9,7 +9,9 @@ use gpui::{
 };
 use i18n::t;
 use router::{Destination, navigate};
-use ui::{ActiveTheme as _, Artwork, Button, Modal, Scrollbar, Scroller, eyebrow, heading};
+use ui::{
+    ActiveTheme as _, Artwork, Button, Glowing as _, Modal, Scrollbar, Scroller, eyebrow, heading,
+};
 
 use crate::shared::effects;
 
@@ -61,7 +63,7 @@ impl AboutArtist {
 }
 
 impl RenderOnce for AboutArtist {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.theme();
         let pressable = self.on_open.is_some();
         let name = self.name.clone();
@@ -86,7 +88,7 @@ impl RenderOnce for AboutArtist {
             .border_color(theme.border)
             .when_some(self.on_open, |this, open| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(theme.secondary))
+                    .glow(theme.secondary, window, cx)
                     .on_click(move |event, window, cx| open(event, window, cx))
             })
             .child(Artwork::new(self.cover).size(PORTRAIT).circle())
@@ -188,9 +190,9 @@ fn blurb(biography: Option<String>) -> SharedString {
         .unwrap_or_else(|| t!("artist-about-fallback"))
 }
 
-/// Apple's biographies mark titles with `<i>` italics. Strips the tags and returns the plain
-/// text with the byte ranges to draw slanted, for `bio_text`. A tag without its partner, or
-/// one this does not know, is dropped rather than shown.
+/// Apple's biographies mark titles with `<i>` italics, in either case. Strips the tags and
+/// returns the plain text with the byte ranges to draw slanted, for `bio_text`. A tag without
+/// its partner, or one this does not know, is dropped rather than shown.
 fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
     let mut plain = String::with_capacity(biography.len());
     let mut italics = Vec::new();
@@ -204,8 +206,8 @@ fn rich(biography: &str) -> (SharedString, Vec<Range<usize>>) {
             break;
         };
         match &after[..=end] {
-            "<i>" => open = Some(plain.len()),
-            "</i>" => {
+            "<i>" | "<I>" => open = Some(plain.len()),
+            "</i>" | "</I>" => {
                 if let Some(start) = open.take()
                     && start < plain.len()
                 {

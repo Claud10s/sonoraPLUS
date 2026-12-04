@@ -1,20 +1,21 @@
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, Pixels, Point, Render, SharedString, WeakEntity,
-    Window, div, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, FontWeight, Pixels, Point, Render,
+    SharedString, WeakEntity, Window, div, px,
 };
 use i18n::t;
-use music::{Credit, Track};
+use music::{Credit, Lyrics, Track};
 use router::{Destination, Link as _};
-use state::{Playback, SongDetail, Sonora};
+use state::{LyricsState, Outcome, Playback, SongDetail, SongPageChanged, Sonora, Toasts};
 use ui::{
-    ActiveTheme as _, Avatar, Button, Fact, InfoCard, Initials, Popup, Scrollbar, Scroller,
-    Skeleton, Tails as _, Text, clock,
+    ActiveTheme as _, Avatar, Button, Fact, Glowing as _, InfoCard, Initials, Popup, Scrollbar,
+    Scroller, Skeleton, Tails as _, Text, clock,
 };
 
 use crate::shared::about::{AboutArtist, about_modal};
 use crate::shared::cells;
+use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{
     HeroMetaStrip, HeroPlayButton, PageHero, copyright_notice, release_date_label,
 };
@@ -36,6 +37,7 @@ pub(crate) struct SongView {
     about_open: bool,
     track_menu: ItemMenu,
     context_menu: Option<Point<Pixels>>,
+    cover_viewer: Entity<CoverViewer>,
     me: WeakEntity<Self>,
 }
 
@@ -66,20 +68,27 @@ impl SongView {
         playback: Entity<Playback>,
         cx: &mut Context<Self>,
     ) -> Self {
-        cx.observe(&detail, |this, _, cx| {
+        cx.subscribe(&detail, |this, _, _: &SongPageChanged, cx| {
             this.scrollbar
                 .read(cx)
                 .scroll()
                 .set_offset(gpui::Point::default());
             this.about_open = false;
-            cx.notify();
         })
         .detach();
+        cx.observe(&detail, |_, _, cx| cx.notify()).detach();
         cx.observe(&playback, |_, _, cx| cx.notify()).detach();
         let library = Sonora::global(cx).library.clone();
         cx.observe(&library, |_, _, cx| cx.notify()).detach();
+        let settings = Sonora::global(cx).settings.clone();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
+        let chrome = crate::chrome::Chrome::entity(cx);
+        cx.observe(&chrome, |_, _, cx| cx.notify()).detach();
         let me = cx.entity_id();
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));
+        let cover_viewer = cx.new(CoverViewer::new);
+        // The hero cover hides while the viewer shows it, until the cover lands back on it.
+        cx.observe(&cover_viewer, |_, _, cx| cx.notify()).detach();
 
         Self {
             detail,
@@ -89,22 +98,49 @@ impl SongView {
             about_open: false,
             track_menu: ItemMenu::new(playlist_scrollbar, cx),
             context_menu: None,
+            cover_viewer,
             me: cx.weak_entity(),
         }
     }
 
-    fn hero(&self, track: &Track, cx: &Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let cover = self
+    /// The cover the hero shows for `track`: its album's large cover, or for a local track its
+    /// own embedded art first.
+    fn cover(&self, track: &Track, cx: &App) -> Option<String> {
+        let album_cover = self
             .detail
             .read(cx)
             .album()
-            .and_then(|album| album.album.cover_large.clone())
-            .or_else(|| track.cover.clone());
-        let album = self.detail.read(cx).album().map(|detail| &detail.album);
-        let release = album
-            .map(|album| release_date_label(&album.release_date))
-            .filter(|release| !release.is_empty());
+            .and_then(|album| album.album.cover_large.clone());
+        // A local track's own embedded art is already full size and can differ from its album's,
+        // which is only the first track's art, so it wins over the album's.
+        let local = track.id.as_ref().is_some_and(music::TrackId::is_local)
+            || track
+                .cover
+                .as_ref()
+                .is_some_and(|url| url.starts_with("file://"));
+        match local {
+            true => track.cover.clone().or(album_cover),
+            false => album_cover.or_else(|| track.cover.clone()),
+        }
+    }
+
+    /// Opens the song's `large` cover in the viewer.
+    fn open_cover_viewer(
+        &mut self,
+        owner: Option<String>,
+        title: SharedString,
+        large: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.cover_viewer.update(cx, |viewer, cx| {
+            viewer.open(owner, title, large, false, cx);
+        });
+    }
+
+    fn hero(&self, track: &Track, cx: &Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let cover = self.cover(track, cx);
+        let release = self.release_label(track, cx);
 
         let mut meta = HeroMetaStrip::new().item(cells::artist_links(
             "song-artists",
@@ -119,6 +155,7 @@ impl SongView {
 
         let actions = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(HeroPlayButton::new(
@@ -135,14 +172,31 @@ impl SongView {
                             router::navigate(Destination::Album(album_id.clone().into()), cx);
                         }),
                 )
-            });
+            })
+            .when(
+                Sonora::global(cx).settings.read(cx).lyrics_enabled(),
+                |this| this.child(self.copy_lyrics_button(cx)),
+            );
 
         let pin = track.pin().map(|pin| pin.cover(cover.clone()));
         let view = self.me.clone();
+        let view_cover = cover.clone().map(|cover| {
+            let view = self.me.clone();
+            let owner = track.id.as_ref().map(ToString::to_string);
+            let title = SharedString::from(track.name.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                view.update(cx, |this, cx| {
+                    this.open_cover_viewer(owner.clone(), title.clone(), cover.clone(), cx);
+                })
+                .ok();
+            }
+        });
 
         PageHero::new("song-hero", track.name.clone())
             .pin(pin)
             .cover(cover)
+            .cover_away(self.cover_viewer.read(cx).is_open())
+            .when_some(view_cover, |hero, on_cover| hero.on_cover_click(on_cover))
             .eyebrow(t!("song-eyebrow"))
             .meta(meta)
             .actions(actions)
@@ -159,6 +213,36 @@ impl SongView {
             .into_any_element()
     }
 
+    fn copy_lyrics_button(&self, cx: &Context<Self>) -> Button {
+        let detail = self.detail.clone();
+        let loading = detail.read(cx).lyrics_loading();
+        Button::new("copy-song-lyrics")
+            .icon("icons/copy.svg")
+            .label(match loading {
+                true => t!("lyrics-loading"),
+                false => t!("lyrics-copy"),
+            })
+            .outline()
+            .disabled(loading)
+            .on_click(move |_, _, cx| {
+                detail.update(cx, |detail, cx| {
+                    detail.load_lyrics(
+                        |result, cx| match result {
+                            Ok(sheet) => copy_lyrics(sheet, cx),
+                            Err(LyricsState::Instrumental) => {
+                                Toasts::show(Outcome::Info, "lyrics-instrumental", cx)
+                            }
+                            Err(LyricsState::Failed(_)) => {
+                                Toasts::show(Outcome::Failed, "lyrics-failed", cx)
+                            }
+                            Err(_) => Toasts::show(Outcome::Info, "lyrics-missing", cx),
+                        },
+                        cx,
+                    );
+                });
+            })
+    }
+
     fn menu(&self, cx: &mut Context<Self>) -> Option<Popup> {
         let position = self.context_menu?;
         let track = self.detail.read(cx).track().cloned()?;
@@ -173,21 +257,26 @@ impl SongView {
         )
     }
 
+    /// Formats the track date, using the album date when it supplies compatible detail.
+    fn release_label(&self, track: &Track, cx: &Context<Self>) -> Option<SharedString> {
+        let album = self
+            .detail
+            .read(cx)
+            .album()
+            .and_then(|detail| detail.album.release_date);
+        track.release_date_with(album).map(release_date_label)
+    }
+
     fn overview(&self, track: &Track, cx: &Context<Self>) -> AnyElement {
         let album = self.detail.read(cx).album();
         let album_name = album
             .map(|detail| detail.album.name.clone())
             .unwrap_or_else(|| track.album.clone());
-        let release = album
-            .map(|detail| detail.album.release_date.clone())
-            .unwrap_or_default();
-        let release = match release.is_empty() {
-            true => t!("common-unknown"),
-            false => release_date_label(&release),
-        };
+        let release = self
+            .release_label(track, cx)
+            .unwrap_or_else(|| t!("common-unknown"));
         let label = album
-            .map(|detail| detail.album.label.clone())
-            .filter(|value| !value.is_empty())
+            .and_then(|detail| detail.album.label_name().map(str::to_owned))
             .map(SharedString::from)
             .unwrap_or_else(|| t!("common-not-provided"));
         let number = match (track.disc_number, track.track_number) {
@@ -214,24 +303,38 @@ impl SongView {
             (
                 "song-fact-popularity",
                 t!("song-popularity"),
-                t!("song-popularity-value", value = track.popularity),
+                t!("unit-percent", value = track.popularity),
             ),
         ];
         InfoCard::new(t!("song-about"))
             .spoken("song-about-card")
             .stretch()
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(
-                        facts
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (id, name, value))| {
-                                Fact::new(name, value).spoken(id).striped(index % 2 == 1)
-                            }),
-                    ),
+                div().flex().flex_col().children(
+                    facts
+                        .into_iter()
+                        .chain(
+                            (!track.album_artist.is_empty() && track.album_artist != track.artists)
+                                .then(|| {
+                                    (
+                                        "song-fact-album-artist",
+                                        t!("song-album-artist"),
+                                        SharedString::from(track.album_artist.clone()),
+                                    )
+                                }),
+                        )
+                        .chain(track.isrc.as_ref().map(|isrc| {
+                            (
+                                "song-fact-isrc",
+                                t!("tags-isrc"),
+                                SharedString::from(isrc.clone()),
+                            )
+                        }))
+                        .enumerate()
+                        .map(|(index, (id, name, value))| {
+                            Fact::new(name, value).spoken(id).striped(index % 2 == 1)
+                        }),
+                ),
             )
             .into_any_element()
     }
@@ -316,9 +419,9 @@ impl SongView {
                                 .aria_label(name)
                                 .aria_description(role)
                                 .cursor_pointer()
-                                .hover(|style| style.bg(theme.secondary_hover))
                                 .rounded(theme.radius)
                                 .link(Destination::Artist(id.into()))
+                                .glowed(theme.secondary_hover)
                                 .into_any_element(),
                             None => row.into_any_element(),
                         }
@@ -327,9 +430,11 @@ impl SongView {
             .into_any_element()
     }
 
-    fn discovery(&self, track: &Track, cx: &Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let tags = track.tags.clone();
+    fn discovery(track: &Track) -> AnyElement {
+        let genres = match track.genres.is_empty() {
+            true => t!("common-not-available"),
+            false => SharedString::from(track.genres.join(", ")),
+        };
         let languages = match track.languages.is_empty() {
             true => t!("common-not-provided"),
             false => SharedString::from(
@@ -348,57 +453,28 @@ impl SongView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().when_else(
-                        tags.is_empty(),
-                        |this| {
-                            this.child(
-                                Fact::new(t!("song-genres"), t!("common-not-available"))
-                                    .spoken("song-fact-genres"),
+                    .child(Fact::new(t!("song-genres"), genres).spoken("song-fact-genres"))
+                    .when_some(track.bpm, |this, bpm| {
+                        this.child(
+                            Fact::new(
+                                t!("song-tempo"),
+                                t!("unit-bpm", value = f64::from(bpm.round())),
                             )
-                        },
-                        |this| {
-                            this.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .justify_between()
-                                    .gap_4()
-                                    .min_w_0()
-                                    .px(theme.metrics.pad)
-                                    .py(theme.metrics.pad / 2.)
-                                    .child(
-                                        ui::spoken("song-genres", t!("song-genres"))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_color(theme.muted_foreground),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex_wrap()
-                                            .justify_end()
-                                            .gap_2()
-                                            .children(tags.into_iter().enumerate().map(
-                                                |(index, tag)| {
-                                                    ui::spoken(("song-genre", index), tag)
-                                                        .max_w_full()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .px_3()
-                                                        .py_1()
-                                                        .rounded_full()
-                                                        .bg(theme.secondary)
-                                                        .border_1()
-                                                        .border_color(theme.border)
-                                                        .text_size(theme.text(Text::Small))
-                                                },
-                                            )),
-                                    ),
-                            )
-                        },
-                    ))
+                            .spoken("song-fact-tempo"),
+                        )
+                    })
+                    .when(!track.tags.is_empty(), |this| {
+                        this.child(
+                            Fact::new(t!("song-tags"), track.tags.join(", "))
+                                .spoken("song-fact-tags"),
+                        )
+                    })
+                    .when(!track.moods.is_empty(), |this| {
+                        this.child(
+                            Fact::new(t!("song-moods"), track.moods.join(", "))
+                                .spoken("song-fact-moods"),
+                        )
+                    })
                     .child(
                         Fact::new(t!("song-language"), languages)
                             .spoken("song-fact-language")
@@ -562,7 +638,15 @@ impl SongView {
 }
 
 impl Render for SongView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.detail.read(cx).track().map(|track| {
+            let owner = track.id.as_ref().map(ToString::to_string);
+            (owner, self.cover(track, cx))
+        });
+        let (owner, cover) = shown.unwrap_or_default();
+        self.cover_viewer.update(cx, |viewer, cx| {
+            viewer.close_if_stale(owner.as_deref(), cover.as_deref(), window, cx)
+        });
         if let Some(failure) = self.failure(cx) {
             return div()
                 .id("song-failure")
@@ -584,8 +668,12 @@ impl Render for SongView {
             .size_full()
             .child(
                 Scroller::new("song-page", &self.scrollbar)
-                    .bottom_inset(crate::chrome::Chrome::bottom(cx))
-                    .px(theme.metrics.inset)
+                    .hold()
+                    .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
+                    .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
+                    .map(|page| {
+                        crate::chrome::Chrome::sides(theme.metrics.inset, window, cx).pad(page)
+                    })
                     .py(theme.metrics.inset)
                     .when(loading && track.is_none(), |this| {
                         this.child(self.loading(cx))
@@ -612,18 +700,20 @@ impl Render for SongView {
                                             .flex_col()
                                             .gap_5()
                                             .child(self.credits(&track, cx))
-                                            .child(self.discovery(&track, cx)),
+                                            .child(Self::discovery(&track)),
                                     ),
                             )
                             .when_some(self.artist_profile(cx), |this, profile| {
                                 this.child(div().pt_5().child(profile))
                             })
                             .when_some(
-                                self.detail
-                                    .read(cx)
-                                    .album()
-                                    .and_then(|album| album.album.copyrights.first())
-                                    .cloned(),
+                                self.detail.read(cx).album().and_then(|album| {
+                                    album
+                                        .album
+                                        .copyright_lines()
+                                        .first()
+                                        .map(|&line| line.to_owned())
+                                }),
                                 |this, copyright| {
                                     this.child(
                                         ui::spoken("song-copyright", copyright_notice(&copyright))
@@ -638,6 +728,28 @@ impl Render for SongView {
             )
             .children(self.menu(cx))
             .children(self.about_dialog(cx))
+            .child(self.cover_viewer.clone())
             .into_any_element()
     }
+}
+
+/// Copies the original text of the whole sheet, including any backing vocals.
+fn copy_lyrics(lyrics: Lyrics, cx: &mut App) {
+    let text = match lyrics {
+        Lyrics::Plain { text, .. } => text,
+        Lyrics::Synced { lines } => lines
+            .iter()
+            .flat_map(|line| {
+                std::iter::once(line.text.as_str())
+                    .chain(line.secondary.iter().map(|lane| lane.text.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    if text.trim().is_empty() {
+        Toasts::show(Outcome::Info, "lyrics-missing", cx);
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    Toasts::show(Outcome::Done, "toast-lyrics-copied", cx);
 }

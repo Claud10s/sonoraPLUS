@@ -11,16 +11,20 @@ pub(crate) enum TrackField {
     Title,
     Artists,
     Album,
+    Genre,
     AddedAt,
+    LikedAt,
     AddedBy,
     PlayedAt,
     Plays,
     Duration,
+    Random,
 }
 
 const LENGTH: Pixels = px(84.);
 const CREDITED: Pixels = px(144.);
 const CONTRIBUTOR: Pixels = px(168.);
+const FILED: Pixels = px(132.);
 const ALBUM_LENGTH: Pixels = px(120.);
 const ALBUM_PLAYS: Pixels = px(108.);
 
@@ -39,12 +43,16 @@ const TITLE: ColumnSpec<TrackField> = ColumnSpec {
     ..COLUMN
 };
 
+/// The artists of a track, off until the listener turns the column on. While it is off, or once a
+/// narrow table has no room for it, the artists draw under the title.
 const ARTISTS: ColumnSpec<TrackField> = ColumnSpec {
     field: TrackField::Artists,
     key: "artists",
     header: "column-artist",
     width: Width::Fill(0.212),
     rank: HANDY,
+    folds: true,
+    optional: true,
     ..COLUMN
 };
 
@@ -57,6 +65,18 @@ const ALBUM: ColumnSpec<TrackField> = ColumnSpec {
     ..COLUMN
 };
 
+/// The genres a track is filed under, shown once the listener turns the column on. It ranks with
+/// the album and sits after it, so a narrow table drops the genres first.
+const GENRE: ColumnSpec<TrackField> = ColumnSpec {
+    field: TrackField::Genre,
+    key: "genre",
+    header: "column-genre",
+    width: Width::Fixed(FILED),
+    rank: SPARE,
+    optional: true,
+    ..COLUMN
+};
+
 const ADDED_AT: ColumnSpec<TrackField> = ColumnSpec {
     field: TrackField::AddedAt,
     key: "added-at",
@@ -65,6 +85,16 @@ const ADDED_AT: ColumnSpec<TrackField> = ColumnSpec {
     rank: NICE,
     first: Sort::Descending,
     ..COLUMN
+};
+
+/// The day a favorite was made, for a shelf that lists its whole catalog and so dates each row by
+/// when it joined. It stays off until the listener turns it on, and sorts from the sort menu.
+const LIKED_AT: ColumnSpec<TrackField> = ColumnSpec {
+    field: TrackField::LikedAt,
+    key: "liked-at",
+    header: "column-date-liked",
+    optional: true,
+    ..ADDED_AT
 };
 
 const ADDED_BY: ColumnSpec<TrackField> = ColumnSpec {
@@ -94,9 +124,11 @@ const DURATION: ColumnSpec<TrackField> = ColumnSpec {
     field: TrackField::Duration,
     key: "duration",
     header: "column-length",
+    icon: Some("icons/clock.svg"),
     align: TextAlign::Right,
     width: Width::Fixed(LENGTH),
     rank: USEFUL,
+    rigid: true,
     ..COLUMN
 };
 
@@ -114,11 +146,6 @@ const ALBUM_TITLE: ColumnSpec<TrackField> = ColumnSpec {
     ..TITLE
 };
 
-const ALBUM_ARTISTS: ColumnSpec<TrackField> = ColumnSpec {
-    width: Width::Fill(0.335),
-    ..ARTISTS
-};
-
 const ALBUM_PLAYCOUNT: ColumnSpec<TrackField> = ColumnSpec {
     width: Width::Fixed(ALBUM_PLAYS),
     ..PLAYS
@@ -129,17 +156,46 @@ const ALBUM_DURATION: ColumnSpec<TrackField> = ColumnSpec {
     ..DURATION
 };
 
-pub(crate) const LIBRARY_COLUMNS: &[ColumnSpec<TrackField>] =
-    &[INDEX, COVER, TITLE, ARTISTS, ALBUM, ADDED_AT, DURATION];
+/// A shuffled order. It has no cells to draw, so it stays out of the column menu and is offered
+/// in the Sort menu alone, see `TrackSource::sorts_by`.
+const RANDOM: ColumnSpec<TrackField> = ColumnSpec {
+    field: TrackField::Random,
+    key: "random",
+    header: "column-random",
+    optional: true,
+    ..COLUMN
+};
 
-pub(crate) const PLAYLIST_COLUMNS_SHARED: &[ColumnSpec<TrackField>] =
-    &[INDEX, COVER, TITLE, ARTISTS, ALBUM, CREDITED_AT, DURATION];
+pub(crate) const LIBRARY_COLUMNS: &[ColumnSpec<TrackField>] = &[
+    INDEX, COVER, TITLE, ARTISTS, ALBUM, GENRE, ADDED_AT, DURATION,
+];
 
-pub(crate) const PLAYLIST_COLUMNS_BLEND: &[ColumnSpec<TrackField>] =
-    &[INDEX, COVER, TITLE, ARTISTS, ALBUM, ADDED_BY, DURATION];
+/// The songs of the library page, which alone can date the favorites apart from the catalog.
+pub(crate) const SONGS_COLUMNS: &[ColumnSpec<TrackField>] = &[
+    INDEX, COVER, TITLE, ARTISTS, ALBUM, GENRE, ADDED_AT, LIKED_AT, DURATION, RANDOM,
+];
 
-pub(crate) const HISTORY_COLUMNS: &[ColumnSpec<TrackField>] =
-    &[INDEX, COVER, TITLE, ARTISTS, ALBUM, PLAYED_AT, DURATION];
+pub(crate) const PLAYLIST_COLUMNS_SHARED: &[ColumnSpec<TrackField>] = &[
+    INDEX,
+    COVER,
+    TITLE,
+    ARTISTS,
+    ALBUM,
+    GENRE,
+    CREDITED_AT,
+    DURATION,
+];
+
+pub(crate) const PLAYLIST_COLUMNS_BLEND: &[ColumnSpec<TrackField>] = &[
+    INDEX, COVER, TITLE, ARTISTS, ALBUM, GENRE, ADDED_BY, DURATION,
+];
+
+/// Internet radio stations, which have a name and a logo and none of a song's other columns.
+pub(crate) const STATION_COLUMNS: &[ColumnSpec<TrackField>] = &[INDEX, COVER, TITLE];
+
+pub(crate) const HISTORY_COLUMNS: &[ColumnSpec<TrackField>] = &[
+    INDEX, COVER, TITLE, ARTISTS, ALBUM, GENRE, PLAYED_AT, DURATION,
+];
 
 pub(crate) const ARTIST_COLUMNS: &[ColumnSpec<TrackField>] = &[
     INDEX,
@@ -160,16 +216,11 @@ pub(crate) const ARTIST_COLUMNS_LEAN: &[ColumnSpec<TrackField>] = &[
     DURATION,
 ];
 
-pub(crate) const ALBUM_COLUMNS: &[ColumnSpec<TrackField>] = &[
-    INDEX,
-    ALBUM_TITLE,
-    ALBUM_ARTISTS,
-    ALBUM_PLAYCOUNT,
-    ALBUM_DURATION,
-];
+pub(crate) const ALBUM_COLUMNS: &[ColumnSpec<TrackField>] =
+    &[INDEX, ALBUM_TITLE, ALBUM_PLAYCOUNT, ALBUM_DURATION];
 
 pub(crate) const ALBUM_COLUMNS_LEAN: &[ColumnSpec<TrackField>] =
-    &[INDEX, ALBUM_TITLE, ALBUM_ARTISTS, ALBUM_DURATION];
+    &[INDEX, ALBUM_TITLE, ALBUM_DURATION];
 
 pub(crate) fn playlist_columns(blend: bool, shared: bool) -> &'static [ColumnSpec<TrackField>] {
     match (blend, shared) {

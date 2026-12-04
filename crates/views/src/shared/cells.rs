@@ -6,20 +6,22 @@ use std::time::Duration;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, Hsla, MouseButton, Pixels, SharedString,
-    Stateful, Task, Window, div, px, svg,
+    AnyElement, App, Context, Div, ElementId, Entity, HighlightStyle, Hsla, MouseButton,
+    MouseDownEvent, Pixels, SharedString, Stateful, StyledText, Task, Window, div, px, relative,
+    rems, svg,
 };
 use i18n::t;
-use music::{ArtistRef, Contributor};
+use music::{ArtistRef, Contributor, SavedArtist};
 use router::{Destination, Link as _, navigate};
-use state::Playback;
+use state::{Playback, Sonora};
 use ui::{
-    ActiveTheme as _, Artwork, Avatar, Cell, ExplicitBadge, InlineLink, InlineLinks, ROW_GROUP,
-    Theme, clock, tabular,
+    ActiveTheme as _, Artwork, Avatar, Badge, Cell, InlineLink, InlineLinks, Pin, PinKind,
+    Pinnable, ROW_GROUP, STACKED_LEADING, Tails as _, Text, Theme, clock, tabular,
 };
 
 use crate::chrome::Chrome;
 use crate::shared::hero::release_date_label;
+use crate::shared::menus::{CardMenu, Item};
 
 const PLAY: &str = "icons/play.svg";
 const PLAYING: &str = "icons/music-2.svg";
@@ -68,7 +70,7 @@ impl RenderOnce for Thumb {
 
         Artwork::new(self.url)
             .id(("artwork", self.row))
-            .size(theme.metrics.thumb)
+            .size(theme.metrics.table_thumb)
     }
 }
 
@@ -81,7 +83,7 @@ impl RenderOnce for Face {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
 
-        Avatar::new(self.url).size(theme.metrics.thumb)
+        Avatar::new(self.url).size(theme.metrics.table_thumb)
     }
 }
 
@@ -254,21 +256,41 @@ pub(crate) fn transport<F>(cell: &Cell<F>, resting: AnyElement, hover: Transport
         .into_any_element()
 }
 
+/// A cell whose text opens `to` when clicked. With a `menu` item the text hauls that item when
+/// dragged and opens the item's menu when right-clicked, in place of the row's. The rest of the
+/// cell stays the row's.
 pub(crate) fn link<F>(
     cell: &Cell<F>,
     id: &'static str,
     value: impl Into<SharedString>,
     color: Hsla,
     to: Destination,
+    menu: Option<Item>,
 ) -> AnyElement {
     let value = value.into();
-    line(cell, Some(color))
+    let text = div()
         .id((id, cell.row))
+        .min_w_0()
+        .truncate()
         .role(Role::Link)
         .aria_label(value.clone())
         .hover(|style| style.underline())
         .link(to)
-        .child(value)
+        .when_some(menu.as_ref().and_then(Item::pin), Pinnable::pin)
+        .when_some(menu, |this, item| {
+            this.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+                let playback = Sonora::global(cx).playback.clone();
+                CardMenu::opener(item.clone(), playback)(event, window, cx);
+            })
+        })
+        .child(value);
+
+    line(cell, Some(color))
+        .flex()
+        .items_center()
+        .child(text)
         .into_any_element()
 }
 
@@ -287,6 +309,33 @@ pub(crate) fn artist_links(
         color,
     )
     .on_click(|id, cx| navigate(Destination::Artist(id), cx))
+    .on_secondary(artist_menu_at)
+    .pin_with(|link, cx| {
+        let id = link.value.as_deref()?;
+        let library = Sonora::global(cx).library.read(cx);
+        let cover = library.artist(id).and_then(|artist| artist.cover.clone());
+        Some(Pin::new(PinKind::Artist, id, link.label.as_ref()).cover(cover))
+    })
+}
+
+/// Opens an artist's menu where the pointer is, for a right click on the artist's name.
+fn artist_menu_at(link: &InlineLink, event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    let Some(id) = link.value.as_deref() else {
+        return;
+    };
+    let sonora = Sonora::global(cx);
+    let artist = sonora
+        .library
+        .read(cx)
+        .artist(id)
+        .cloned()
+        .unwrap_or_else(|| SavedArtist {
+            id: id.to_owned(),
+            name: link.label.to_string(),
+            ..SavedArtist::default()
+        });
+    let playback = sonora.playback.clone();
+    CardMenu::opener(Item::Artist(artist), playback)(event, window, cx);
 }
 
 pub(crate) fn artists<F>(
@@ -324,6 +373,40 @@ pub(crate) fn length<F>(cell: &Cell<F>, value: Duration, muted: Hsla) -> AnyElem
     )
 }
 
+/// The name of a library row in `color`, followed by the local file badge when `local`. The text
+/// node is keyed to the call site like `dim`.
+#[track_caller]
+pub(crate) fn name<F>(
+    cell: &Cell<F>,
+    value: impl Into<SharedString>,
+    color: Hsla,
+    local: bool,
+) -> AnyElement {
+    let caller = Location::caller();
+    if !local {
+        return said(line(cell, Some(color)), caller, value.into());
+    }
+    line(cell, Some(color))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(said(div().min_w_0().truncate(), caller, value.into()))
+        .child(local_badge(cell.row))
+        .into_any_element()
+}
+
+/// The badge a local file carries beside its name on a library page that mixes both shelves,
+/// announced as a local file.
+pub(crate) fn local_badge(row: usize) -> AnyElement {
+    div()
+        .id(("local-badge", row))
+        .role(Role::Image)
+        .aria_label(t!("song-local"))
+        .flex_none()
+        .child(Badge::icon(crate::shared::blend::LOCAL_MARK))
+        .into_any_element()
+}
+
 /// Puts `value` in `frame` and exposes it to screen readers as a label. Empty text stays out of
 /// the tree.
 fn said(frame: Div, id: impl Into<ElementId>, value: SharedString) -> AnyElement {
@@ -341,7 +424,8 @@ fn said(frame: Div, id: impl Into<ElementId>, value: SharedString) -> AnyElement
 pub(crate) fn stamp(seconds: Option<i64>) -> SharedString {
     seconds
         .and_then(|seconds| jiff::Timestamp::new(seconds, 0).ok())
-        .map(|stamp| release_date_label(&stamp.strftime("%Y-%m-%d").to_string()))
+        .and_then(|stamp| music::ReleaseDate::parse(&stamp.strftime("%Y-%m-%d").to_string()))
+        .map(release_date_label)
         .unwrap_or_default()
 }
 
@@ -351,8 +435,8 @@ pub(crate) fn relative_stamp(seconds: Option<i64>) -> SharedString {
     };
     let zone = jiff::tz::TimeZone::system();
     let now = jiff::Timestamp::now();
-    let played = stamp.to_zoned(zone.clone());
-    let today = now.to_zoned(zone).date();
+    let played = stamp.to_zoned_datetime(zone.clone());
+    let today = now.to_zoned_datetime(zone).date();
     let minutes = (now.as_second() - stamp.as_second()) / 60;
     let time = played.strftime("%H:%M").to_string();
 
@@ -365,7 +449,9 @@ pub(crate) fn relative_stamp(seconds: Option<i64>) -> SharedString {
             t!("date-yesterday", time = &time)
         }
         _ => {
-            let date = release_date_label(&played.strftime("%Y-%m-%d").to_string());
+            let stamp = played.strftime("%Y-%m-%d").to_string();
+            let date =
+                music::ReleaseDate::parse(&stamp).map_or_else(|| stamp.into(), release_date_label);
             t!("date-time", date = &date, time = &time)
         }
     }
@@ -386,36 +472,48 @@ pub(crate) fn count(value: u64) -> SharedString {
     SharedString::from(grouped)
 }
 
+/// A track's title with its badges, and `under` on a second, smaller line when the table folded
+/// a column under the title. `subtitle` is the byte offset where a subtitle starts in `value`
+/// and the style it is drawn in.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn title<F>(
     cell: &Cell<F>,
     value: impl Into<SharedString>,
+    subtitle: Option<(usize, HighlightStyle)>,
     color: Option<Hsla>,
     explicit: Option<SharedString>,
-    press: Option<Tap>,
+    under: Option<AnyElement>,
     status: Option<AnyElement>,
     is_liked: Option<AnyElement>,
 ) -> AnyElement {
     let value = value.into();
     let text = div()
         .id(("track-title", cell.row))
-        .role(match press.is_some() {
-            true => Role::Link,
-            false => Role::Paragraph,
-        })
+        .role(Role::Paragraph)
         .aria_label(value.clone())
         .min_w_0()
         .truncate()
-        .child(value)
-        .when_some(press, |this, press| {
-            this.cursor_pointer()
-                .hover(|style| style.underline())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    press(cx);
-                })
-        });
+        .tails()
+        .child(
+            match subtitle.filter(|(at, _)| value.is_char_boundary(*at)) {
+                Some((at, faint)) => {
+                    StyledText::new(value.clone()).with_highlights([(at..value.len(), faint)])
+                }
+                None => StyledText::new(value),
+            },
+        );
 
-    line(cell, color)
+    let top = match under.is_some() {
+        // the line is exactly as tall as its text, so a badge or the heart button beside the title
+        // overhangs it instead of pushing the artists down
+        true => div()
+            .w_full()
+            .min_w_0()
+            .h(rems(STACKED_LEADING))
+            .line_height(relative(STACKED_LEADING)),
+        false => line(cell, color),
+    };
+    let top = top
         .flex()
         .items_center()
         .gap_1p5()
@@ -427,11 +525,44 @@ pub(crate) fn title<F>(
                     .role(Role::Image)
                     .aria_label(label)
                     .flex_none()
-                    .child(ExplicitBadge::new()),
+                    .child(Badge::explicit()),
             )
         })
         .when_some(status, |this, status| this.child(status))
-        .when_some(is_liked, |this, is_liked| this.child(is_liked))
+        .when_some(is_liked, |this, is_liked| this.child(is_liked));
+
+    let Some(under) = under else {
+        return top.into_any_element();
+    };
+    cell.middle()
+        .flex_col()
+        .items_start()
+        .justify_center()
+        .gap_1p5()
+        .when_some(color, |this, color| this.text_color(color))
+        .child(top)
+        .child(under)
+        .into_any_element()
+}
+
+/// The artists of a track as a second, smaller line under its title.
+pub(crate) fn artists_under(
+    artists: Vec<ArtistRef>,
+    fallback: impl Into<SharedString>,
+    color: Hsla,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        // not clipped, since the tight line would cut off the underline of a hovered link, and the
+        // links fit their own width
+        .flex()
+        .text_size(theme.text(Text::Small))
+        .line_height(relative(STACKED_LEADING))
+        .child(
+            artist_links(SharedString::new_static("artist"), artists, fallback, color).truncate(),
+        )
         .into_any_element()
 }
 
@@ -508,8 +639,10 @@ pub(crate) fn blank<F>(cell: &Cell<F>) -> AnyElement {
     cell.frame().into_any_element()
 }
 
+/// The room a page leaves for its content once `inset` is taken off its width. On a wide window
+/// this is measured against the centred page, not the whole content area.
 pub(crate) fn content_width(window: &Window, inset: Pixels, cx: &App) -> Pixels {
-    (Chrome::content(window, cx) - inset).max(ui::MIN_CONTENT)
+    (Chrome::page(window, cx) - inset).max(ui::MIN_CONTENT)
 }
 
 #[cfg(test)]

@@ -1,23 +1,30 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cli::commands::{
-    self, Item, Kind, Level, PlaybackCommand, ProviderCommand, QueueCommand, Request, SearchQuery,
-    SessionCommand, Switch, Time, Watch,
+    self, Item, Kind, Level, PlaybackCommand, PlaylistCommand, ProviderCommand, QueueCommand,
+    Request, SearchQuery, SessionCommand, Switch, Time, Watch,
 };
-use cli::wire::{self, Current, Failure, Reply, SessionInfo, State, Value};
+use cli::wire::{
+    self, Current, Failure, LyricsStatus, QueueEntry, QueueEntryKind, QueueSnapshot, Reply,
+    SessionInfo, State, Value,
+};
 use futures::future;
 use gpui::{App, Context, Entity, Subscription, Task};
 use music::link::Linked;
-use music::{Album, MediaKind, MusicApi, MusicProvider, Playlist, SavedArtist, Track};
+use music::{
+    Found, Lyrics as Sheet, LyricsHit, MediaKind, MusicApi, MusicProvider, RadioSeed, Track,
+    TrackId,
+};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::search::{self, Catalog};
 use crate::{
-    Hit, Io, Library, Origin, Playback, PlaybackState, QueuePlacement, Repeat, Session,
-    SessionState, Shelf, Sonora, Whence, join, noted,
+    Addition, Hit, Io, Library, LibraryPart, LyricsState, Origin, Playback, PlaybackState,
+    QueueKind, QueuePlacement, QueuePosition, Repeat, Session, SessionState, Shelf, Sonora, Whence,
+    join, noted,
 };
 
 /// What `sonora current` calls the provider of a local file, the slug `sonora providers` gives it.
@@ -26,14 +33,6 @@ const LOCAL: &str = "local";
 /// How often a watch looks again on its own, for the position it reports and for a change made
 /// somewhere that does not go through `Playback`, such as the volume of a steered device.
 const WATCH_TICK: Duration = Duration::from_secs(1);
-
-/// What the four searches of a query answered: songs, albums, playlists and artists.
-type Found = (
-    anyhow::Result<Vec<Track>>,
-    anyhow::Result<Vec<Album>>,
-    anyhow::Result<Vec<Playlist>>,
-    anyhow::Result<Vec<SavedArtist>>,
-);
 
 /// Carries out what the command line asks of the running Sonora. Playback goes through
 /// `Playback`, so a device steered over Connect is the one that obeys. A command that fetches
@@ -50,7 +49,7 @@ pub struct Control {
     /// Command lines following what plays, as `sonora watch`.
     watchers: Vec<Watcher>,
     /// What keeps the watchers told, held only while there are any.
-    watching: Option<(Subscription, Task<()>)>,
+    watching: Option<([Subscription; 2], Task<()>)>,
     _session: Subscription,
 }
 
@@ -82,7 +81,10 @@ enum Place {
 /// An item to queue, checked on the main thread and fetched on tokio.
 enum Source {
     Path(PathBuf),
-    /// The link as typed, for the failure that names it, and what it points at.
+    /// A track already read from the local library, which needs no fetch.
+    Track(Box<Track>),
+    /// The link as typed, or a name for a local match, for the failure that names it, and what
+    /// it points at.
     Link(String, Linked),
 }
 
@@ -133,7 +135,11 @@ impl Control {
             told: None,
         });
         if self.watching.is_none() {
-            let observed = cx.observe(&self.playback, |this, _, cx| this.tell(cx));
+            let ticks = self.playback.read(cx).ticks().clone();
+            let observed = [
+                cx.observe(&self.playback, |this, _, cx| this.tell(cx)),
+                cx.observe(&ticks, |this, _, cx| this.tell(cx)),
+            ];
             let ticking = cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(WATCH_TICK).await;
@@ -186,13 +192,76 @@ impl Control {
                 .playback
                 .update(cx, |playback, cx| play(playback, command, cx)),
             Request::Queue(command) => return self.queue(command, reply, cx),
+            Request::Playlists(command) => return self.playlists(command, reply, cx),
             Request::Provider(command) => return self.provider(command, reply, cx),
             Request::Search(query) => return self.search(query, reply, cx),
             Request::Session(command) => session(command, cx),
+            Request::Lyrics => Reply::Value(Value::Lyrics(lyrics(self.playback.read(cx), cx))),
+            Request::Like(switch) => return self.like(switch, reply, cx),
             // a watch is answered as a stream, by `watch`, and never reaches here
             Request::Watch(_) => Reply::Failed(Failure::Malformed),
         };
         reply.send(answer).ok();
+    }
+
+    /// Reads or changes the favorite state of the track shown by the active playback device.
+    fn like(
+        &mut self,
+        switch: Option<Switch>,
+        reply: oneshot::Sender<Reply>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(track) = self.playback.read(cx).shown_track(cx) else {
+            reply.send(Reply::Failed(Failure::NoCurrentTrack)).ok();
+            return;
+        };
+        let Some(id) = track.id.as_ref() else {
+            reply.send(Reply::Failed(Failure::MissingTrackId)).ok();
+            return;
+        };
+        let shelf = Shelf::of_track(id);
+        if self.session.read(cx).client_of(shelf).is_none() {
+            reply.send(Reply::Failed(Failure::Unsupported)).ok();
+            return;
+        }
+        let saved = {
+            let library = self.library.read(cx);
+            if library.loading(shelf, LibraryPart::Tracks) || library.pending(id) {
+                reply.send(Reply::Failed(Failure::Busy)).ok();
+                return;
+            }
+            library.saved(id)
+        };
+        let Some(switch) = switch else {
+            reply.send(Reply::Value(Value::Liked(saved))).ok();
+            return;
+        };
+        let wanted = favorite_target(saved, switch);
+        if wanted == saved {
+            reply.send(Reply::Done).ok();
+            return;
+        }
+        let completed = self
+            .library
+            .update(cx, |library, cx| library.save_track(track, wanted, cx));
+        let key = self.issued;
+        self.issued += 1;
+        let task = cx.spawn(async move |this, cx| {
+            let answer = match completed.await {
+                Ok(true) => Reply::Done,
+                Ok(false) => Reply::Failed(Failure::FavoriteUpdateFailed),
+                Err(error) => {
+                    log::warn!("control: favorite update ended before it completed: {error}");
+                    Reply::Failed(Failure::FavoriteUpdateFailed)
+                }
+            };
+            this.update(cx, |this, _| {
+                reply.send(answer).ok();
+                this.pending.remove(&key);
+            })
+            .ok();
+        });
+        self.pending.insert(key, task);
     }
 
     /// Queues the items of `command`, or the best hit of the search it carries, which first has
@@ -204,10 +273,39 @@ impl Control {
         cx: &mut Context<Self>,
     ) {
         let (items, placement) = match command {
+            QueueCommand::Snapshot => {
+                let snapshot = queue_snapshot(self.playback.read(cx), cx);
+                reply.send(Reply::Value(Value::Queue(snapshot))).ok();
+                return;
+            }
             QueueCommand::Add(items) => (items, Place::Queue(QueuePlacement::End)),
             QueueCommand::PlayNext(items) => (items, Place::Queue(QueuePlacement::Next)),
+            QueueCommand::At { items, position } => {
+                let Some(placement) = Self::placement_for(position) else {
+                    reply.send(Reply::Failed(Failure::Malformed)).ok();
+                    return;
+                };
+                // A steered device only accepts an append. Refuse before fetching anything so
+                // no track lands at the end of a queue the listener never asked us to change.
+                let steered = self.playback.read(cx).steered(cx).is_some();
+                if steered {
+                    reply.send(Reply::Failed(Failure::SteeredReadOnly)).ok();
+                    return;
+                }
+                (items, Place::Queue(placement))
+            }
             QueueCommand::Play(items) => (items, Place::Now),
+            edit @ (QueueCommand::Remove { .. }
+            | QueueCommand::Move { .. }
+            | QueueCommand::ClearUpcoming) => {
+                reply.send(self.edit_queue(edit, cx)).ok();
+                return;
+            }
         };
+        if let [Item::Local { text, kind }] = items.as_slice() {
+            let (text, kind) = (text.clone(), *kind);
+            return self.local(text, kind, placement, reply, cx);
+        }
         if !items.iter().any(|item| matches!(item, Item::Search { .. })) {
             return self.enqueue(items, placement, reply, cx);
         }
@@ -233,6 +331,233 @@ impl Control {
         });
     }
 
+    /// Lists or changes the listener's playlists. A change answers once Sonora has accepted it;
+    /// the app posts its own result when the provider finishes, as it does for edits in the UI.
+    fn playlists(
+        &mut self,
+        command: PlaylistCommand,
+        reply: oneshot::Sender<Reply>,
+        cx: &mut Context<Self>,
+    ) {
+        if let PlaylistCommand::List = command {
+            let library = self.library.read(cx);
+            let items = [Shelf::Streaming, Shelf::Local]
+                .into_iter()
+                .flat_map(|shelf| library.state(shelf).playlists())
+                .map(|playlist| wire::PlaylistSummary {
+                    id: playlist.id.clone(),
+                    name: playlist.name.clone(),
+                    public: playlist.public,
+                    owned: playlist.owned,
+                })
+                .collect();
+            reply.send(Reply::Value(Value::Playlists(items))).ok();
+            return;
+        }
+
+        let (shelf, id) = match &command {
+            PlaylistCommand::Create { local, .. } => (
+                match local {
+                    true => Shelf::Local,
+                    false => Shelf::Streaming,
+                },
+                None,
+            ),
+            PlaylistCommand::Rename { id, .. }
+            | PlaylistCommand::Visibility { id, .. }
+            | PlaylistCommand::Delete { id } => (Shelf::of(id), Some(id.clone())),
+            PlaylistCommand::AddTracks { id, tracks }
+            | PlaylistCommand::RemoveTracks { id, tracks } => {
+                if tracks.is_empty() {
+                    reply.send(Reply::Failed(Failure::Malformed)).ok();
+                    return;
+                }
+                if self
+                    .library
+                    .read(cx)
+                    .playlist(id)
+                    .is_some_and(|playlist| playlist.read_only)
+                {
+                    reply.send(Reply::Failed(Failure::ReadOnlyPlaylist)).ok();
+                    return;
+                }
+                (Shelf::of(id), Some(id.clone()))
+            }
+            PlaylistCommand::List => unreachable!(),
+        };
+
+        // These are the same conditions the library refuses a change under, so the reply says
+        // busy rather than claiming an edit that never started.
+        let blocked = {
+            let library = self.library.read(cx);
+            library.playlist_busy() || id.as_deref().is_some_and(|id| library.reordering(id))
+        };
+        let client = self.session.read(cx).client_of(shelf);
+        let answer = if blocked {
+            Reply::Failed(Failure::Busy)
+        } else if let Some(client) = client {
+            match command {
+                // The library counts one row per copy of a track, so read the playlist to keep
+                // the count and Undo right when the same id appears more than once.
+                PlaylistCommand::RemoveTracks { id, tracks } => {
+                    let epoch = self.library.read(cx).shelf_epoch(shelf);
+                    let fetch_id = id.clone();
+                    // `playlist_tracks` walks every page; `playlist` only returns the first one
+                    // on providers that paginate, which would leave later copies behind.
+                    let fetch = Io::global(cx)
+                        .spawn(async move { client.playlist_tracks(&fetch_id).await });
+                    let key = self.issued;
+                    self.issued += 1;
+                    let task = cx.spawn(async move |this, cx| {
+                        let fetched = join(fetch).await;
+                        this.update(cx, |this, cx| {
+                            let wanted: HashSet<TrackId> =
+                                tracks.iter().map(TrackId::from).collect();
+                            let rows = match fetched {
+                                Ok(tracks) => Some(
+                                    tracks
+                                        .into_iter()
+                                        .filter_map(|track| track.id)
+                                        .filter(|track_id| wanted.contains(track_id))
+                                        .collect::<Vec<_>>(),
+                                ),
+                                Err(error) => {
+                                    log::warn!(
+                                        "control: cannot read a playlist before removing tracks: {error:#}"
+                                    );
+                                    None
+                                }
+                            };
+                            // The provider that answered the fetch may not be the one on duty
+                            // now, and the library writes with the account active at write time.
+                            let changed_account =
+                                this.library.read(cx).shelf_epoch(shelf) != epoch;
+                            // Without the exact rows the library would miscount repeated tracks
+                            // and undo only one copy, so refuse the edit instead.
+                            let answer = if changed_account {
+                                Reply::Failed(Failure::AccountChanged)
+                            } else {
+                                match rows {
+                                    Some(rows) if rows.is_empty() => {
+                                        Reply::Failed(Failure::NothingFound(tracks.join(" ")))
+                                    }
+                                    Some(rows) => {
+                                        let started = this.library.update(cx, |library, cx| {
+                                            library
+                                                .remove_tracks_from_playlist(id.clone(), rows, cx)
+                                        });
+                                        match started {
+                                            true => Reply::Done,
+                                            false => Reply::Failed(Failure::Busy),
+                                        }
+                                    }
+                                    None => Reply::Failed(Failure::Unfetched(id)),
+                                }
+                            };
+                            reply.send(answer).ok();
+                            this.pending.remove(&key);
+                        })
+                        .ok();
+                    });
+                    self.pending.insert(key, task);
+                    return;
+                }
+                change => {
+                    self.library.update(cx, |library, cx| match change {
+                        PlaylistCommand::Create { name, tracks, .. } => library.create_playlist(
+                            name,
+                            Addition::Tracks(typed(tracks)),
+                            shelf,
+                            cx,
+                        ),
+                        PlaylistCommand::Rename { id, name } => {
+                            library.rename_playlist(id, name, cx)
+                        }
+                        PlaylistCommand::Visibility { id, public } => {
+                            library.set_playlist_public(id, public, cx)
+                        }
+                        PlaylistCommand::AddTracks { id, tracks } => {
+                            library.add_tracks_to_playlist(id, Addition::Tracks(typed(tracks)), cx)
+                        }
+                        PlaylistCommand::Delete { id } => library.delete_playlist(id, cx),
+                        PlaylistCommand::RemoveTracks { .. } | PlaylistCommand::List => {
+                            unreachable!()
+                        }
+                    });
+                    Reply::Done
+                }
+            }
+        } else {
+            Reply::Failed(Failure::SignedOut)
+        };
+        reply.send(answer).ok();
+    }
+
+    /// Applies a remove, move or clear to the local queue and says how it went. While another
+    /// device has playback the queue on show is its own and read-only, so every edit is refused.
+    fn edit_queue(&mut self, edit: QueueCommand, cx: &mut Context<Self>) -> Reply {
+        if self.playback.read(cx).steered(cx).is_some() {
+            return Reply::Failed(Failure::SteeredReadOnly);
+        }
+        self.playback.update(cx, |playback, cx| {
+            let (done, uid) = match edit {
+                QueueCommand::Remove { uid } => (playback.remove_queued(&uid, cx), uid),
+                QueueCommand::Move { uid, gap } => (playback.move_queued(&uid, gap, cx), uid),
+                QueueCommand::ClearUpcoming => {
+                    playback.clear_queued(cx);
+                    return Reply::Done;
+                }
+                _ => return Reply::Failed(Failure::Unsupported),
+            };
+            match done {
+                true => Reply::Done,
+                false => Reply::Failed(Failure::UnknownQueueEntry(uid)),
+            }
+        })
+    }
+
+    /// Where a 1-based queue position puts its items. Position 1 is the `Next` placement, the same
+    /// as `play-next`, and a later one is a gap the queue caps ahead of the suggested tracks.
+    fn placement_for(position: usize) -> Option<QueuePlacement> {
+        match position.checked_sub(1) {
+            None => None,
+            Some(0) => Some(QueuePlacement::Next),
+            Some(gap) => Some(QueuePlacement::Gap(gap)),
+        }
+    }
+
+    /// Plays or queues the best match of `text` and `kind` in the local library, ranked as the
+    /// search page ranks it. With nothing found, nothing is fetched or played.
+    fn local(
+        &mut self,
+        text: String,
+        kind: Kind,
+        placement: Place,
+        reply: oneshot::Sender<Reply>,
+        cx: &mut Context<Self>,
+    ) {
+        let sources: Vec<Source> = {
+            let library = self.library.read(cx).state(Shelf::Local);
+            search::matching(
+                library.tracks(),
+                library.albums(),
+                library.playlists(),
+                &text,
+                search_kind(kind),
+                1,
+            )
+            .into_iter()
+            .filter_map(local_source)
+            .collect()
+        };
+        if sources.is_empty() {
+            reply.send(Reply::Failed(Failure::NothingFound(text))).ok();
+            return;
+        }
+        let client = self.session.read(cx).local_client();
+        self.fetch_into(sources, client, placement, reply, cx);
+    }
+
     /// Fetches every item at once and queues them together, in the order they were given. One
     /// that fails refuses the whole command, so nothing is queued half.
     fn enqueue(
@@ -253,10 +578,21 @@ impl Control {
                 return;
             }
         };
+        let client = self.session.read(cx).client();
+        self.fetch_into(sources, client, placement, reply, cx);
+    }
 
-        let session = self.session.read(cx);
-        let local = session.local_provider();
-        let client = session.client();
+    /// Fetches what `sources` stand for, links through `client`, then places the tracks together
+    /// and answers. One that fails refuses the whole command, so nothing is queued half.
+    fn fetch_into(
+        &mut self,
+        sources: Vec<Source>,
+        client: Option<Arc<dyn MusicApi>>,
+        placement: Place,
+        reply: oneshot::Sender<Reply>,
+        cx: &mut Context<Self>,
+    ) {
+        let local = self.session.read(cx).local_provider();
         let fetch = Io::global(cx).spawn(async move {
             let fetches = sources
                 .into_iter()
@@ -322,17 +658,7 @@ impl Control {
         let fetch = {
             let client = client.clone();
             let asked = query.text.clone();
-            Io::global(cx).spawn(async move {
-                anyhow::Ok(
-                    future::join4(
-                        client.search(&asked),
-                        client.search_albums(&asked),
-                        client.search_playlists(&asked),
-                        client.search_artists(&asked),
-                    )
-                    .await,
-                )
-            })
+            Io::global(cx).spawn(async move { anyhow::Ok(client.search_all(&asked).await) })
         };
         let key = self.issued;
         self.issued += 1;
@@ -360,15 +686,23 @@ impl Control {
     fn hits(
         &self,
         query: &SearchQuery,
-        (tracks, albums, playlists, artists): Found,
+        found: Found,
         client: &dyn MusicApi,
         cx: &mut App,
     ) -> Result<Vec<wire::Hit>, Failure> {
-        if let (Err(error), Err(_), Err(_), Err(_)) = (&tracks, &albums, &playlists, &artists) {
+        if found.is_failed()
+            && let Err(error) = &found.tracks
+        {
             log::warn!("control: cannot search: {error:#}");
             noted(error, cx);
             return Err(Failure::Unfetched(query.text.clone()));
         }
+        let Found {
+            tracks,
+            albums,
+            playlists,
+            artists,
+        } = found;
         let catalog = Catalog {
             tracks: tracks.unwrap_or_default(),
             albums: albums.unwrap_or_default(),
@@ -377,9 +711,10 @@ impl Control {
         };
         let library = self.library.read(cx).state(Shelf::Streaming);
         let ranked = search::rank(
-            library.tracks(),
-            library.albums(),
-            library.playlists(),
+            &[library.tracks()],
+            &[library.albums()],
+            &[library.playlists()],
+            &[],
             &catalog,
             &HashMap::new(),
             &query.text,
@@ -405,6 +740,7 @@ impl Control {
             ProviderCommand::List => Value::Providers(
                 session
                     .providers()
+                    .filter(|info| !info.spare)
                     .map(|info| wire::Provider {
                         slug: info.slug.to_owned(),
                         stored: info.stored,
@@ -469,8 +805,8 @@ impl Control {
         let link = match item {
             Item::Path(path) => return Ok(Source::Path(path)),
             Item::Link(link) => link,
-            // `queue` finds a search before anything reaches here
-            Item::Search { .. } => return Err(Failure::Malformed),
+            // `queue` finds a search or local matches before anything reaches here
+            Item::Search { .. } | Item::Local { .. } => return Err(Failure::Malformed),
         };
         let session = self.session.read(cx);
         let Some((slug, linked)) = session.read_link(&link) else {
@@ -521,6 +857,15 @@ impl Control {
             }
             Place::Queue(placement) => playback.enqueue_tracks(tracks, origin, placement, cx),
         });
+    }
+}
+
+/// Resolves an explicit or relative favorite command to the state it asks for.
+fn favorite_target(saved: bool, switch: Switch) -> bool {
+    match switch {
+        Switch::On => true,
+        Switch::Off => false,
+        Switch::Toggle => !saved,
     }
 }
 
@@ -584,6 +929,14 @@ fn play(playback: &mut Playback, command: PlaybackCommand, cx: &mut Context<Play
             };
             playback.set_volume(f32::from(target.clamp(0, 100)) / 100., cx);
         }
+        PlaybackCommand::Mute(None) => {
+            return Reply::Value(Value::Muted(playback.muted(cx)));
+        }
+        PlaybackCommand::Mute(Some(switch)) => match switch {
+            Switch::On => playback.set_muted(true, cx),
+            Switch::Off => playback.set_muted(false, cx),
+            Switch::Toggle => playback.toggle_muted(cx),
+        },
         PlaybackCommand::Shuffle(None) => {
             return Reply::Value(Value::Shuffle(playback.shown_shuffle(cx)));
         }
@@ -607,14 +960,20 @@ fn play(playback: &mut Playback, command: PlaybackCommand, cx: &mut Context<Play
     Reply::Done
 }
 
+/// The track ids a command names, read from their text.
+fn typed(ids: Vec<String>) -> Vec<TrackId> {
+    ids.into_iter().map(TrackId::from).collect()
+}
+
 /// A search hit as the command line lists it, or `None` for one with no link to act on, as an
-/// artist drawn from a track that names no id.
+/// artist drawn from a track that names no id or a radio station.
 fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
     let (kind, media, id, title, by, duration) = match hit {
+        Hit::Station(_) => return None,
         Hit::Song(track) => (
             Kind::Song,
             MediaKind::Track,
-            track.id?,
+            track.id?.to_string(),
             track.name,
             track.artists,
             Some(track.duration.as_secs()),
@@ -647,6 +1006,7 @@ fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
     let link = client.share_url(media, &id)?;
     Some(wire::Hit {
         kind,
+        id,
         title,
         by,
         duration,
@@ -710,8 +1070,8 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
         }
     };
     let sonora = Sonora::global(cx);
-    let id = track.id.as_deref();
-    let provider = match id.is_some_and(|id| Shelf::of(id).local()) {
+    let id = track.id.as_ref();
+    let provider = match id.is_some_and(TrackId::is_local) {
         true => Some(LOCAL.to_owned()),
         false => sonora.session.read(cx).provider_slug().map(str::to_owned),
     };
@@ -728,12 +1088,135 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
     })
 }
 
+/// A read-only snapshot of the queue as `sonora queue` prints it, in play order. It reads
+/// only what the queue already holds: on a steered device that is the metadata already read
+/// in, whose sections stop at the first track not read in yet, so nothing is fetched from a
+/// provider to answer. With nothing queued it is empty in every section.
+fn queue_snapshot(playback: &Playback, cx: &App) -> QueueSnapshot {
+    let view = playback.shown_queue(cx);
+    let entry = |position: QueuePosition| {
+        view.track(position, cx).map(|track| QueueEntry {
+            track: wire_track(&track),
+            kind: wire_kind(view.kind(position, cx)),
+            uid: playback.queue_uid(position, cx),
+        })
+    };
+    let previous = (0..view.sections.past)
+        .filter_map(|at| entry(QueuePosition::Past(at)))
+        .collect();
+    let current = match view.sections.current {
+        true => entry(QueuePosition::Current),
+        false => None,
+    };
+    let upcoming = (0..view.sections.upcoming)
+        .filter_map(|at| entry(QueuePosition::Upcoming(at)))
+        .collect();
+    QueueSnapshot::bounded(previous, current, upcoming)
+}
+
+/// The lyrics of the current track as `sonora lyrics` prints them. It reads only what `Lyrics`
+/// already holds for the track shown, on the steered device when there is one, and never asks
+/// a source for anything.
+fn lyrics(playback: &Playback, cx: &App) -> wire::LyricsSnapshot {
+    let sonora = Sonora::global(cx);
+    let held = sonora.lyrics.read(cx);
+    let at = match playback.steered(cx) {
+        Some(steered) => steered.state.live_position(),
+        None => playback.live_position(),
+    };
+    lyrics_snapshot(
+        held.state(),
+        sonora.settings.read(cx).lyrics_enabled(),
+        held.current(),
+        at,
+    )
+}
+
+/// What `state` and the lyrics on show say at `at` into the track. Lyrics that are not ready
+/// carry no lines, whatever `hit` still holds, and a synced text has the line sung at `at` and
+/// the one after it.
+fn lyrics_snapshot(
+    state: &LyricsState,
+    enabled: bool,
+    hit: Option<&LyricsHit>,
+    at: Duration,
+) -> wire::LyricsSnapshot {
+    let status = match (enabled, state) {
+        (false, _) => LyricsStatus::Disabled,
+        (true, LyricsState::Idle) => LyricsStatus::Idle,
+        (true, LyricsState::Loading) => LyricsStatus::Loading,
+        (true, LyricsState::Ready) => LyricsStatus::Ready,
+        (true, LyricsState::Instrumental) => LyricsStatus::Instrumental,
+        (true, LyricsState::Missing) => LyricsStatus::Missing,
+        (true, LyricsState::Failed(_)) => LyricsStatus::Failed,
+    };
+    let snapshot = wire::LyricsSnapshot::without(status);
+    let Some(hit) = hit.filter(|_| status == LyricsStatus::Ready) else {
+        return snapshot;
+    };
+    let snapshot = wire::LyricsSnapshot {
+        source: Some(hit.source.to_owned()),
+        instrumental: hit.instrumental,
+        ..snapshot
+    };
+    match &hit.lyrics {
+        Sheet::Plain { text, romanized } => {
+            let romanized: Vec<&str> = romanized
+                .iter()
+                .flat_map(|romanized| romanized.text.lines())
+                .collect();
+            let lines = text
+                .lines()
+                .enumerate()
+                .map(|(at, line)| wire::LyricsLine {
+                    start_ms: None,
+                    text: line.to_owned(),
+                    romanized: romanized.get(at).and_then(|line| romanization(line)),
+                })
+                .collect();
+            snapshot.bounded(false, lines, None)
+        }
+        Sheet::Synced { lines } => {
+            let active = lyrics::active(lines, at);
+            let lines = lines
+                .iter()
+                .map(|line| wire::LyricsLine {
+                    start_ms: Some(u64::try_from(line.start.as_millis()).unwrap_or(u64::MAX)),
+                    text: line.text.clone(),
+                    romanized: line
+                        .romanized
+                        .as_ref()
+                        .and_then(|romanized| romanization(&romanized.text)),
+                })
+                .collect();
+            snapshot.bounded(true, lines, active)
+        }
+    }
+}
+
+/// A romanized line, or `None` when it is blank because the line needs none.
+fn romanization(line: &str) -> Option<String> {
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+fn wire_kind(kind: Option<QueueKind>) -> QueueEntryKind {
+    match kind {
+        Some(QueueKind::Queued) => QueueEntryKind::Queued,
+        Some(QueueKind::Suggested) => QueueEntryKind::Suggested,
+        Some(QueueKind::Context) | None => QueueEntryKind::Context,
+    }
+}
+
 fn wire_origin(origin: &Origin) -> wire::Origin {
     let kind = match origin.whence {
         Whence::Album => wire::OriginKind::Album,
         Whence::Playlist => wire::OriginKind::Playlist,
         Whence::Artist => wire::OriginKind::Artist,
         Whence::Radio => wire::OriginKind::Radio,
+        Whence::CollectionRadio(RadioSeed::Album) => wire::OriginKind::AlbumRadio,
+        Whence::CollectionRadio(RadioSeed::Playlist) => wire::OriginKind::PlaylistRadio,
+        Whence::CollectionRadio(RadioSeed::Artist) => wire::OriginKind::ArtistRadio,
         Whence::Saved => wire::OriginKind::Liked,
         Whence::Local => wire::OriginKind::Local,
     };
@@ -754,7 +1237,7 @@ fn wire_track(track: &Track) -> wire::Track {
             .collect(),
     };
     wire::Track {
-        id: track.id.clone(),
+        id: track.id.as_ref().map(TrackId::to_string),
         title: track.name.clone(),
         artists,
         album: track.album.clone(),
@@ -776,6 +1259,28 @@ fn percent(level: f32) -> u8 {
     (level.clamp(0., 1.) * 100.).round() as u8
 }
 
+/// The search kind a command-line kind names.
+fn search_kind(kind: Kind) -> search::Kind {
+    match kind {
+        Kind::Song => search::Kind::Song,
+        Kind::Album => search::Kind::Album,
+        Kind::Artist => search::Kind::Artist,
+        Kind::Playlist => search::Kind::Playlist,
+    }
+}
+
+/// What a local match plays or queues: a song or a station as it is, an album, artist or
+/// playlist fetched from the local provider. An artist without an id has nothing to fetch.
+fn local_source(hit: Hit) -> Option<Source> {
+    match hit {
+        Hit::Song(track) => Some(Source::Track(track)),
+        Hit::Album(album) => Some(Source::Link(album.name, Linked::Album(album.id))),
+        Hit::Artist(artist) => Some(Source::Link(artist.name, Linked::Artist(artist.id?))),
+        Hit::Playlist(playlist) => Some(Source::Link(playlist.name, Linked::Playlist(playlist.id))),
+        Hit::Station(station) => Some(Source::Track(Box::new(station.track()))),
+    }
+}
+
 /// The tracks a checked item stands for. A file is read by the local provider, a link
 /// fetched from the provider it belongs to.
 async fn fetch(
@@ -791,6 +1296,12 @@ async fn fetch(
             })?;
             return Ok(Batch {
                 tracks: vec![track],
+                origin: None,
+            });
+        }
+        Source::Track(track) => {
+            return Ok(Batch {
+                tracks: vec![*track],
                 origin: None,
             });
         }
@@ -850,4 +1361,129 @@ async fn fetch(
             error: Some(error),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use music::{LyricsLine, RomanizedText};
+
+    use super::*;
+
+    #[test]
+    fn queue_position_one_uses_the_next_placement() {
+        assert_eq!(Control::placement_for(1), Some(QueuePlacement::Next));
+        assert_eq!(Control::placement_for(2), Some(QueuePlacement::Gap(1)));
+        assert_eq!(Control::placement_for(0), None);
+    }
+
+    fn hit(lyrics: Sheet) -> LyricsHit {
+        LyricsHit {
+            source: "test",
+            lyrics,
+            ..Default::default()
+        }
+    }
+
+    fn synced(starts: &[u64]) -> LyricsHit {
+        hit(Sheet::Synced {
+            lines: starts
+                .iter()
+                .map(|start| LyricsLine {
+                    start: Duration::from_secs(*start),
+                    text: start.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        })
+    }
+
+    fn at(hit: &LyricsHit, seconds: u64) -> wire::LyricsSnapshot {
+        lyrics_snapshot(
+            &LyricsState::Ready,
+            true,
+            Some(hit),
+            Duration::from_secs(seconds),
+        )
+    }
+
+    #[test]
+    fn lyrics_that_are_not_ready_carry_no_lines() {
+        let held = synced(&[0, 5]);
+        for (state, enabled, expected) in [
+            (LyricsState::Missing, true, LyricsStatus::Missing),
+            (LyricsState::Loading, true, LyricsStatus::Loading),
+            (LyricsState::Idle, true, LyricsStatus::Idle),
+            (
+                LyricsState::Failed("x".to_owned()),
+                true,
+                LyricsStatus::Failed,
+            ),
+            (LyricsState::Instrumental, true, LyricsStatus::Instrumental),
+            (LyricsState::Ready, false, LyricsStatus::Disabled),
+        ] {
+            let snapshot = lyrics_snapshot(&state, enabled, Some(&held), Duration::ZERO);
+            assert_eq!(snapshot.state, expected);
+            assert!(snapshot.lines.is_empty() && snapshot.source.is_none());
+            assert!(snapshot.current.is_none() && snapshot.next.is_none());
+        }
+        let snapshot = lyrics_snapshot(&LyricsState::Instrumental, true, None, Duration::ZERO);
+        assert!(snapshot.instrumental);
+    }
+
+    #[test]
+    fn the_active_line_follows_the_position() {
+        let held = synced(&[2, 5, 9]);
+        let text = |line: Option<wire::LyricsLine>| line.map(|line| line.text);
+        let before = at(&held, 1);
+        assert_eq!(
+            (text(before.current), text(before.next)),
+            (None, Some("2".into()))
+        );
+        let during = at(&held, 5);
+        assert_eq!(
+            (text(during.current), text(during.next)),
+            (Some("5".into()), Some("9".into()))
+        );
+        let after = at(&held, 60);
+        assert_eq!(
+            (text(after.current), text(after.next)),
+            (Some("9".into()), None)
+        );
+        assert_eq!(after.source.as_deref(), Some("test"));
+        assert!(after.synced);
+        assert_eq!(after.lines[1].start_ms, Some(5000));
+    }
+
+    #[test]
+    fn plain_lyrics_keep_their_romanization_by_line() {
+        let held = hit(Sheet::Plain {
+            text: "さよなら\n\nbye".to_owned(),
+            romanized: Some(RomanizedText {
+                text: "sayonara\n\n".to_owned(),
+                ..Default::default()
+            }),
+        });
+        let snapshot = at(&held, 3);
+        assert!(!snapshot.synced);
+        assert_eq!((snapshot.current, snapshot.next), (None, None));
+        let lines: Vec<_> = snapshot
+            .lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.romanized.as_deref()))
+            .collect();
+        assert_eq!(
+            lines,
+            [("さよなら", Some("sayonara")), ("", None), ("bye", None)]
+        );
+    }
+
+    #[test]
+    fn explicit_favorite_commands_are_idempotent() {
+        assert!(favorite_target(false, Switch::On));
+        assert!(favorite_target(true, Switch::On));
+        assert!(!favorite_target(false, Switch::Off));
+        assert!(!favorite_target(true, Switch::Off));
+        assert!(favorite_target(false, Switch::Toggle));
+        assert!(!favorite_target(true, Switch::Toggle));
+    }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -28,10 +29,12 @@ pub enum Target {
     Album(SharedString),
     Artist(SharedString),
     Playlist(SharedString),
-    /// The Playback tab of settings, where the Widevine module is managed.
+    /// The Playback tab of settings, where the Widevine module and Soloist are managed.
     PlaybackSettings,
-    /// The Providers tab of settings, where a provider is signed in again.
+    /// The streaming services page of settings, where a provider is signed in again.
     ProviderSettings,
+    /// The music folders page of settings, where local folders are added and rescanned.
+    MusicFolders,
 }
 
 /// A button on a toast. Pressing it runs the handler, opens the target or the link if there is
@@ -133,8 +136,14 @@ impl Toast {
         self
     }
 
+    /// Adds a second line. It goes through [`music::redact`] first, since the detail is often an
+    /// error that names the url it failed on, and people share screenshots of toasts.
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
-        self.detail = Some(detail.into());
+        let detail = detail.into();
+        self.detail = Some(match music::redact(&detail) {
+            Cow::Borrowed(_) => detail,
+            Cow::Owned(clean) => clean.into(),
+        });
         self
     }
 
@@ -175,6 +184,19 @@ impl Toast {
         self
     }
 
+    /// Adds a button that runs `run` and then opens the target's page.
+    pub fn lead(
+        mut self,
+        key: impl Into<SharedString>,
+        target: Target,
+        run: impl Fn(&mut App) + 'static,
+    ) -> Self {
+        let mut action = ToastAction::new(key, run);
+        action.target = Some(target);
+        self.action = Some(action);
+        self
+    }
+
     /// Adds a button that opens `url` in the browser.
     pub fn visit(mut self, key: impl Into<SharedString>, url: impl Into<SharedString>) -> Self {
         let mut action = ToastAction::new(key, |_| {});
@@ -186,7 +208,7 @@ impl Toast {
     /// Adds an Undo button. `run` puts back what the toast reports was removed, and has to cope
     /// with everything that may have changed since, since the toast stays up for seconds.
     pub fn undo(self, run: impl Fn(&mut App) + 'static) -> Self {
-        self.action("toast-undo", run)
+        self.action("common-undo", run)
     }
 
     /// Shows how far the work has got, from 0 to 1, as a ring that fills in place of the spinner.

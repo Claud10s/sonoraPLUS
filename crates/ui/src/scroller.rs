@@ -1,11 +1,13 @@
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Div, ElementId, Entity, Interactivity, MouseButton, MouseMoveEvent, Pixels,
-    ScrollWheelEvent, StyleRefinement, Window, div, px,
+    AnyElement, App, Axis, Div, ElementId, Entity, Interactivity, MouseButton, MouseMoveEvent,
+    Pixels, ScrollEvent, StyleRefinement, Window, div, px,
 };
 
 use crate::button::Button;
 use crate::glass::{blurring, glass};
+use crate::glide::mark_scrolling;
+use crate::hold::{Hold, held};
 use crate::scrollbar::{Scrollbar, activate_middle_scroll, cancel_middle_scroll};
 use crate::theme::ActiveTheme as _;
 use crate::veil::effects;
@@ -24,8 +26,27 @@ pub struct Scroller {
     present_surface: bool,
     owns_scroll: bool,
     bottom_inset: Pixels,
+    /// How far below the region's top its scrollbar starts, when the caller sets it.
+    top_inset: Option<Pixels>,
+    /// How far above the region's bottom its scrollbar ends, apart from any `bottom_inset`.
+    bar_bottom: Pixels,
     /// How tall the band along the top is where content fades out as it scrolls away.
     fade_top: Pixels,
+    /// How tall the bands are where content fades at whichever end still has more to scroll to.
+    fade_ends: Pixels,
+    /// How tall the band along the top grows, as the content scrolls up, where it fades out.
+    fade_scrolled: Pixels,
+    /// How tall the band along the bottom is, while more lies below, where content fades out.
+    fade_remaining: Pixels,
+    /// How tall the band along the bottom is where content always fades out.
+    fade_bottom: Pixels,
+    /// Whether the region holds what is at its top when it changes width, and whether that hold
+    /// is active right now.
+    hold: Option<bool>,
+    /// Whether the held content reflowed this frame without the region changing width.
+    reflowed: bool,
+    /// The child held where it stands on screen in place of what is at the top.
+    keep: Option<usize>,
 }
 
 impl Scroller {
@@ -39,8 +60,45 @@ impl Scroller {
             present_surface: true,
             owns_scroll: true,
             bottom_inset: Pixels::ZERO,
+            top_inset: None,
+            bar_bottom: Pixels::ZERO,
             fade_top: Pixels::ZERO,
+            fade_ends: Pixels::ZERO,
+            fade_scrolled: Pixels::ZERO,
+            fade_remaining: Pixels::ZERO,
+            fade_bottom: Pixels::ZERO,
+            hold: None,
+            reflowed: false,
+            keep: None,
         }
+    }
+
+    /// Keeps what is at the top of the region in place when the region changes width and its
+    /// content reflows. The direct children are anchors by their position, and so are any
+    /// `held` items or holding `Deck`s inside them.
+    pub fn hold(self) -> Self {
+        self.hold_while(true)
+    }
+
+    /// Like `hold`, but leaves the scroll alone while `active` is false. It still keeps track
+    /// of the top then, so it holds the right place again once active.
+    pub fn hold_while(mut self, active: bool) -> Self {
+        self.hold = Some(active);
+        self
+    }
+
+    /// Tells a held region its content reflowed this frame even though its width stayed, as
+    /// text wrapped to the width measured a frame earlier does.
+    pub fn reflowed(mut self, reflowed: bool) -> Self {
+        self.reflowed = reflowed;
+        self
+    }
+
+    /// Holds the direct child at `place` where it stands on screen, rather than what is at the
+    /// top, when a held region reflows. Lyrics keep the line being sung in view this way.
+    pub fn keep(mut self, place: Option<usize>) -> Self {
+        self.keep = place;
+        self
     }
 
     /// A region whose child scrolls itself, a `uniform_list` above all. The surface still
@@ -69,11 +127,55 @@ impl Scroller {
         self
     }
 
+    /// Starts the scrollbar `inset` below the region's top, clear of a header pinned there.
+    /// Only the bar moves and the content still scrolls up to the top.
+    pub fn top_inset(mut self, inset: Pixels) -> Self {
+        self.top_inset = Some(inset.max(Pixels::ZERO));
+        self
+    }
+
+    /// Ends the scrollbar `inset` above the region's bottom, clear of a control floating over
+    /// its foot. Only the bar moves and the content still scrolls down to the bottom.
+    pub fn bar_bottom(mut self, inset: Pixels) -> Self {
+        self.bar_bottom = inset.max(Pixels::ZERO);
+        self
+    }
+
     /// Fades content out across a band of `height` along the top, so what scrolls up under a
     /// control above the region melts away instead of being cut off at a hard line. The content
     /// starts below the band, so nothing is faded while the region is at rest.
     pub fn fade_top(mut self, height: Pixels) -> Self {
         self.fade_top = height.max(Pixels::ZERO);
+        self
+    }
+
+    /// Fades content out across a band of `height` at each end that has more to scroll to, so a
+    /// region too short for what it holds says so. An end with nothing past it stays crisp.
+    pub fn fade_ends(mut self, height: Pixels) -> Self {
+        self.fade_ends = height.max(Pixels::ZERO);
+        self
+    }
+
+    /// Fades content out along the top once it scrolls, across a band that grows with the
+    /// distance scrolled up to `height`. Unlike [`Self::fade_top`] it adds no room above the
+    /// content, so the first item still starts at the very top and nothing fades at rest.
+    pub fn fade_scrolled(mut self, height: Pixels) -> Self {
+        self.fade_scrolled = height.max(Pixels::ZERO);
+        self
+    }
+
+    /// The bottom's counterpart of [`Self::fade_scrolled`]: fades content out along the bottom
+    /// while more lies below, across a band that shrinks from `height` to nothing as the end
+    /// comes into view, so nothing fades once the content is scrolled all the way down.
+    pub fn fade_remaining(mut self, height: Pixels) -> Self {
+        self.fade_remaining = height.max(Pixels::ZERO);
+        self
+    }
+
+    /// Fades content out across a band of `height` along the bottom whether or not there is more
+    /// to scroll to, for a region whose foot lies under chrome floating over the window's edge.
+    pub fn fade_bottom(mut self, height: Pixels) -> Self {
+        self.fade_bottom = height.max(Pixels::ZERO);
         self
     }
 }
@@ -106,13 +208,59 @@ impl RenderOnce for Scroller {
             present_surface,
             owns_scroll,
             bottom_inset,
+            top_inset,
+            bar_bottom,
             fade_top,
+            fade_ends,
+            fade_scrolled,
+            fade_remaining,
+            fade_bottom,
+            hold,
+            reflowed,
+            keep,
         } = self;
+        let hold = hold.filter(|_| owns_scroll);
+        let children: Vec<AnyElement> = match hold {
+            Some(_) => children
+                .into_iter()
+                .enumerate()
+                .map(|(place, child)| held(child_key(place), child).into_any_element())
+                .collect(),
+            None => children,
+        };
+        let held_id = id.clone();
 
-        bar.update(cx, |bar, cx| bar.set_track_bottom(bottom_inset, cx));
+        bar.update(cx, |bar, cx| {
+            bar.set_track_bottom(bottom_inset.max(bar_bottom), cx);
+            if let Some(top) = top_inset {
+                bar.set_track_top(top, cx);
+            }
+        });
         let scroll = bar.read(cx).scroll().clone();
+        // The offset runs negative as the content moves up, so it sits between minus the furthest
+        // it can go and zero. Half a pixel of slack keeps a rounded offset from fading an end.
+        let (above, below, scrolled, remaining) = {
+            let (at, end) = (-scroll.offset().y, scroll.max_offset().y);
+            (
+                at > px(0.5),
+                end - at > px(0.5),
+                at.max(Pixels::ZERO),
+                (end - at).max(Pixels::ZERO),
+            )
+        };
+        let end = |more: bool| match more {
+            true => fade_ends,
+            false => Pixels::ZERO,
+        };
+        let (fade_top_end, fade_bottom_end) = (
+            end(above).max(scrolled.min(fade_scrolled)),
+            end(below)
+                .max(remaining.min(fade_remaining))
+                .max(fade_bottom),
+        );
         let overrides = std::mem::take(base.style());
         bar.read(cx).sync();
+        bar.read(cx).revive(window);
         let presentation = bar.read(cx).presentation();
         let gliding = bar.clone();
 
@@ -125,7 +273,8 @@ impl RenderOnce for Scroller {
                     .restrict_scroll_to_axis()
                     .track_scroll(&scroll)
             })
-            .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(move |event: &ScrollEvent, window, cx| {
+                mark_scrolling(cx);
                 match event.delta.precise() {
                     true => gliding.update(cx, |bar, _| bar.stirred()),
                     false => gliding.update(cx, |bar, _| bar.nudge(window)),
@@ -155,6 +304,14 @@ impl RenderOnce for Scroller {
         if present_surface {
             surface = surface.layer_translate(presentation);
         }
+        let surface = match hold {
+            Some(active) => Hold::new(held_id, Axis::Vertical, &scroll, surface)
+                .active(active)
+                .reflowed(reflowed)
+                .keep(keep.map(child_key))
+                .into_any_element(),
+            None => surface.into_any_element(),
+        };
 
         div()
             .relative()
@@ -166,6 +323,11 @@ impl RenderOnce for Scroller {
                     .when(fade_top > Pixels::ZERO && effects(), |this| {
                         this.fade_edges(fade_top, Pixels::ZERO)
                     })
+                    .when(
+                        (fade_top_end > Pixels::ZERO || fade_bottom_end > Pixels::ZERO)
+                            && effects(),
+                        |this| this.fade_edges(fade_top_end, fade_bottom_end),
+                    )
                     .child(surface),
             )
             .child(bar)
@@ -282,4 +444,9 @@ pub fn return_to(
             }),
         cx,
     ))
+}
+
+/// The key a held region anchors its direct child at `place` by.
+fn child_key(place: usize) -> ElementId {
+    ElementId::NamedInteger("scroller-child".into(), place as u64)
 }

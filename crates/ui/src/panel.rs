@@ -10,6 +10,7 @@ use crate::metrics::snapped;
 
 const GRIP: Pixels = px(12.);
 const GRIP_INSET: Pixels = px(-6.);
+/// How far a grip that clears a scrollbar moves out past the panel's edge.
 const GRIP_CLEARANCE: Pixels = px(4.);
 const GRIP_PRIORITY: usize = 0;
 
@@ -37,6 +38,7 @@ pub struct Panel {
     max: Pixels,
     reach: Option<Pixels>,
     fill: bool,
+    /// Whether the grip moves out past the edge, clear of a scrollbar along it.
     clearance: bool,
     /// How far above the panel's foot the resize grip ends.
     grip_bottom: Pixels,
@@ -80,8 +82,10 @@ impl Panel {
         self
     }
 
-    pub fn clears_scrollbar(mut self) -> Self {
-        self.clearance = true;
+    /// Moves the resize grip out past the panel's edge while `clears` is true, so a scrollbar
+    /// along that edge can still be grabbed under it.
+    pub fn clears_scrollbar(mut self, clears: bool) -> Self {
+        self.clearance = clears;
         self
     }
 
@@ -193,7 +197,7 @@ fn grip(
         .cursor_col_resize()
         .map(|handle| match side {
             Side::Left => handle.right(GRIP_INSET - clearance),
-            Side::Right => handle.left(GRIP_INSET + clearance),
+            Side::Right => handle.left(GRIP_INSET - clearance),
         })
         .on_drag_move(move |event: &DragMoveEvent<Grab>, window, cx| {
             let grab = event.drag(cx);

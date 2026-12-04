@@ -56,7 +56,15 @@ pub struct BookData {
 
 impl BookData {
     pub fn ensure_track(&mut self, provider: &str, track: &Track) -> &mut BookTrack {
-        let key = track_key(provider, track.id.as_deref().unwrap_or_default());
+        let key = track_key(
+            provider,
+            track
+                .id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default()
+                .as_str(),
+        );
         let row = self.tracks.entry(key.clone()).or_insert_with(|| BookTrack {
             song: key.clone(),
             key,
@@ -233,7 +241,7 @@ impl BookStore {
                 Ok((
                     r.get::<_, String>(0)?,
                     Track {
-                        id: Some(r.get(1)?),
+                        id: Some(r.get::<_, String>(1)?.into()),
                         name: r.get(2)?,
                         artists: r.get(3)?,
                         album: r.get(4)?,
@@ -252,6 +260,7 @@ impl BookStore {
                         tags: vec![],
                         languages: vec![],
                         credits: vec![],
+                        ..Track::default()
                     },
                     r.get::<_, i64>(7)?.max(0) as u64,
                     r.get::<_, u64>(8)?,
@@ -273,9 +282,9 @@ impl BookStore {
 pub fn parse_text(text: &str) -> Result<Lyrics> {
     ensure!(text.len() as u64 <= MAX_IMPORT, "lyrics file is too large");
     let text = text.trim_start_matches('\u{feff}');
-    let lines = music::lyrics::lrc::parse(text);
+    let lines = lyrics::lrc::parse(text);
     let sheet = match lines.is_empty() {
-        true => Lyrics::plain(text),
+        true => lyrics::plain(text),
         false => Lyrics::Synced {
             lines: lines.into(),
         },
@@ -322,7 +331,13 @@ pub fn validate_revision(revision: &Revision) -> Result<()> {
         revision.key
             == track_key(
                 &revision.provider,
-                revision.track.id.as_deref().unwrap_or_default()
+                revision
+                    .track
+                    .id
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+                    .as_str()
             ),
         "revision track mismatch"
     );

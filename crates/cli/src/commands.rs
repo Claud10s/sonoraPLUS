@@ -46,6 +46,13 @@ pub enum Request {
     Watch(Watch),
     /// Commands serving Sonora Session, listening together with other Sonora apps
     Session(SessionCommand),
+    /// Commands serving the listener's playlists. Stands for `sonora playlist ...`
+    Playlists(PlaylistCommand),
+    /// The lyrics of the current track, as already held, without looking any up. Stands for
+    /// `sonora lyrics`
+    Lyrics,
+    /// Reads or changes whether the current track is a favorite. Stands for `sonora like`
+    Like(Option<Switch>),
 }
 
 impl Request {
@@ -54,6 +61,31 @@ impl Request {
     pub fn streams(&self) -> bool {
         matches!(self, Self::Watch(_))
     }
+}
+
+/// Commands serving playlist management
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlaylistCommand {
+    /// Lists the playlists in the library. Stands for `sonora playlist list`
+    List,
+    /// Creates a playlist, optionally filled with track ids. Stands for
+    /// `sonora playlist create <name>`
+    Create {
+        name: String,
+        tracks: Vec<String>,
+        local: bool,
+    },
+    /// Renames a playlist. Stands for `sonora playlist rename <id> <name>`
+    Rename { id: String, name: String },
+    /// Sets whether a playlist is public. Stands for `sonora playlist public <id> on|off`
+    Visibility { id: String, public: bool },
+    /// Adds track ids to a playlist. Stands for `sonora playlist add <id> <track>...`
+    AddTracks { id: String, tracks: Vec<String> },
+    /// Drops track ids from a playlist. Stands for `sonora playlist remove <id> <track>...`
+    RemoveTracks { id: String, tracks: Vec<String> },
+    /// Deletes a playlist. Stands for `sonora playlist delete <id>`
+    Delete { id: String },
 }
 
 /// How `sonora watch` follows what plays.
@@ -105,6 +137,8 @@ pub enum PlaybackCommand {
     CurrentTrack,
     /// Returns or sets volume in order to `Switch`. Stands for `sonora volume < +/-N|N >`
     Volume(Option<Level>),
+    /// Returns or sets playback mute. Stands for `sonora mute [on|off|toggle]`
+    Mute(Option<Switch>),
     /// Returns or sets playback shuffle in order to `Switch`. Stands for `sonora shuffle <on|off|toggle>`
     Shuffle(Option<Switch>),
     /// Returns or sets playback repeat in order to `Repeat`. Stands for `sonora repeat <off|all|one>`
@@ -142,13 +176,26 @@ pub enum SessionCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum QueueCommand {
+    /// Returns a read-only snapshot of the queue, without changing playback. Stands for
+    /// `sonora queue`
+    Snapshot,
     /// Queues items after the ones queued by hand. Stands for `sonora add <items>`
     Add(Vec<Item>),
     /// Queues items right after the current track. Stands for `sonora play-next <items>`
     PlayNext(Vec<Item>),
+    /// Queues items at a 1-based position in the upcoming queue: 1 plays next. Stands for
+    /// `sonora add --at N <items>`
+    At { items: Vec<Item>, position: usize },
     /// Plays items at once, right after the current track so the rest of the queue follows
     /// them. Stands for `sonora play <items>`
     Play(Vec<Item>),
+    /// Removes the upcoming queue row with this occurrence id. Stands for `sonora queue remove <uid>`
+    Remove { uid: String },
+    /// Moves an upcoming row to a gap in the upcoming queue. Stands for
+    /// `sonora queue move <uid> <gap>`
+    Move { uid: String, gap: usize },
+    /// Drops everything queued after the current track. Stands for `sonora queue clear`
+    ClearUpcoming,
 }
 
 /// Something to queue: a link of the current provider, or a file the running Sonora reads.
@@ -161,6 +208,12 @@ pub enum Item {
     /// The best hit of this kind for a search on the current provider, the one `sonora search`
     /// lists first. It is queued alone. Stands for `sonora add -s <query>`
     Search {
+        text: String,
+        kind: Kind,
+    },
+    /// The best match of this kind in the local library, ranked as the search page ranks it,
+    /// with no provider asked. It is queued alone. Stands for `sonora add -s <query> --local`
+    Local {
         text: String,
         kind: Kind,
     },

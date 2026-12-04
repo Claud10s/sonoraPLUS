@@ -146,6 +146,8 @@ pub struct SortAxis {
     pub key: &'static str,
     pub label: SharedString,
     pub order: Option<Sort>,
+    /// Whether the order has a direction worth showing, which a shuffle has not.
+    pub directed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,7 +295,7 @@ impl RenderOnce for RangeScrubber {
         let state = Rc::new(RangeState {
             id: id.clone(),
             bounds: bounds.clone(),
-            active: active.clone(),
+            active,
         });
         let on_change = on_change.map(Rc::new);
 
@@ -315,7 +317,6 @@ impl RenderOnce for RangeScrubber {
         };
 
         let dragged = {
-            let state = state.clone();
             let on_change = on_change.clone();
             let mine = id.clone();
             let stops = stops.clone();

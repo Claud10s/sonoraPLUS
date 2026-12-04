@@ -3,7 +3,7 @@ use gpui::{AnyElement, App, Context, MouseButton, Pixels, SharedString, div, px,
 use i18n::t;
 use router::{Destination, navigate};
 use state::Outputs;
-use ui::{ActiveTheme as _, Button, Picker, Switch, Text};
+use ui::{ActiveTheme as _, Button, Glowing as _, Picker, Switch, Text};
 
 use super::{Group, Row, SettingsView, Slot};
 use crate::shared::equalizer::sound_picker;
@@ -30,18 +30,24 @@ impl SettingsView {
             }
         };
         vec![
-            Group::new("settings-group-output", "icons/volume-2.svg").rows(output),
-            Group::new("settings-equalizer", "icons/sliders-horizontal.svg")
-                .rows([Slot::Equalizer]),
+            Group::new("settings-group-output").rows(output),
+            Group::new("settings-equalizer").rows([Slot::Equalizer]),
         ]
     }
 
-    /// The device picker, whose "System default" follows whatever the system plays on.
-    pub(super) fn output_device_row(&self) -> AnyElement {
-        self.row(
+    /// The device picker, whose "System default" follows whatever the system plays on. While
+    /// Soloist plays Spotify a red mark by the picker says the output settings reach local
+    /// files only.
+    pub(super) fn output_device_row(&self, cx: &App) -> AnyElement {
+        let row = Row::new(
             t!("settings-output-device"),
             self.output_picker.clone().into_any_element(),
-        )
+        );
+        match self.local_only(cx) {
+            Some(note) => row.warning(note),
+            None => row,
+        }
+        .into_any_element()
     }
 
     /// Why nothing plays: the device to play on would not open. It stands in for the rate and
@@ -97,10 +103,11 @@ impl SettingsView {
                 music::output::system_audio_settings_uri(device.map(|device| device.id.as_str()))
             }
         };
+        let khz = |rate: u32| t!("unit-khz", value = f64::from(rate) / 1_000.);
         let rate = current
-            .map(|rate| t!("settings-sample-rate-value", khz = f64::from(rate) / 1_000.))
+            .map(khz)
             .unwrap_or_else(|| t!("settings-output-idle"));
-        let rate = ui::spoken("sample-rate-value", rate);
+        let rate = ui::spoken_steady("sample-rate-value", rate, rates.iter().copied().map(khz));
         let stepper = current
             .filter(|_| rates.len() > 1 && !following)
             .map(|current| {
@@ -182,7 +189,13 @@ impl SettingsView {
         let buffer = current
             .map(|frames| SharedString::from(frames.to_string()))
             .unwrap_or_else(|| t!("settings-output-idle"));
-        let buffer = ui::spoken("buffer-value", buffer);
+        let buffer = ui::spoken_steady(
+            "buffer-value",
+            buffer,
+            buffers
+                .iter()
+                .map(|frames| SharedString::from(frames.to_string())),
+        );
         let stepper = current.filter(|_| buffers.len() > 1).map(|current| {
             output_stepper(
                 "buffer",
@@ -211,9 +224,12 @@ impl SettingsView {
 
     /// The way into the equalizer: its name, a picker of every sound it can play, its switch and
     /// a chevron. The row opens the equalizer page, while the picker and the switch work in place.
+    /// While Soloist plays Spotify a line under the name says the equalizer reaches local files
+    /// only.
     pub(super) fn equalizer_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let on = self.equalizer.read(cx).enabled();
+        let note = self.local_only(cx);
         let sound = sound_picker(SOUND, &self.popovers, &self.equalizer, &self.settings, cx)
             .width(Picker::REGULAR)
             .name(t!("equalizer-sound"));
@@ -225,13 +241,13 @@ impl SettingsView {
             .flex()
             .items_center()
             .gap_3()
-            .h(theme.metrics.list_row)
+            .min_h(theme.metrics.list_row)
             .mx_neg_3()
             .px_3()
             .rounded(theme.radius)
             .cursor_pointer()
-            .hover(|style| style.bg(theme.secondary_hover))
             .on_click(|_, _, cx| navigate(Destination::Equalizer, cx))
+            .when_some(note.clone(), |row, note| row.aria_description(note))
             .child(
                 div()
                     .flex_1()
@@ -239,6 +255,15 @@ impl SettingsView {
                     .truncate()
                     .child(t!("settings-equalizer")),
             )
+            .children(note.map(|note| {
+                super::rows::mark(
+                    "settings-equalizer-soloist".into(),
+                    "icons/triangle-alert.svg",
+                    theme.status_error,
+                    note,
+                    cx,
+                )
+            }))
             .child(
                 div()
                     .flex_none()
@@ -265,6 +290,7 @@ impl SettingsView {
                     .flex_none()
                     .text_color(theme.muted_foreground),
             )
+            .glowed(theme.secondary_hover)
             .into_any_element()
     }
 }

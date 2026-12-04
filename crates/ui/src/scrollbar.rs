@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use crate::glide::Glide;
+use crate::motion::{Glowing as _, Sprung, paced, spring};
 use crate::theme::ActiveTheme as _;
 
 const BAR: Pixels = px(6.);
@@ -18,7 +19,11 @@ const THUMB_INSET: Pixels = px(4.);
 const MIN_THUMB: Pixels = px(24.);
 const TRACK_INSET: Pixels = px(4.);
 const LINGER: Duration = Duration::from_secs(2);
-const IDLE: f32 = 0.;
+/// How long the spring takes to fade the bar in as the region scrolls and out once it settles,
+/// before the listener's pace stretches it.
+const FADE: Duration = Duration::from_millis(250);
+/// How close the fade may come to shown or hidden and still count as landed.
+const FADE_REST: f32 = 0.005;
 const RESTING: f32 = 0.35;
 const ACTIVE: f32 = 0.55;
 const MIDDLE_SCROLL_DEADZONE: Pixels = px(8.);
@@ -122,32 +127,39 @@ pub fn scrolled(scroll: &ScrollHandle) -> Pixels {
     (-scroll.offset().y).clamp(Pixels::ZERO, scroll.max_offset().y)
 }
 
-pub fn quantize(scroll: &ScrollHandle, window: &Window) {
-    let offset = scroll.offset();
-    let snapped = crate::metrics::snapped(offset.y, window);
-    if snapped != offset.y {
-        scroll.set_offset(point(offset.x, snapped));
-    }
-}
-
 pub struct Scrollbar {
     scroll: ScrollHandle,
     list: Option<ListState>,
     seen: Pixels,
+    /// Whether the bar shows, from the moment the region scrolls until it has rested a while.
     awake: bool,
+    /// Whether the pointer is over the strip along the region's edge. With [`Self::on_thumb`]
+    /// it keeps a bar that shows from fading out, but never brings up a hidden one.
     hovered: bool,
+    /// Whether the pointer is over the thumb, which stands in from that strip and so hears the
+    /// pointer apart from it.
+    on_thumb: bool,
     always_visible: bool,
+    /// Whether the bar only shows where the region is while it scrolls and takes no pointer.
+    passive: bool,
     track_inset: Pixels,
+    /// How far the thumb stands in from the region's side edge.
+    edge_inset: Pixels,
     track_top: Pixels,
     track_bottom: Pixels,
     maximum: Option<Pixels>,
     hover_guard: Option<HoverGuard>,
     scroll_guard: Option<ScrollGuard>,
     linger: Option<Task<()>>,
+    /// How far the bar has faded in, springing towards shown while it is awake.
+    fade: Sprung,
     glide: Glide,
     following: bool,
     nudges: u64,
     middle_scroll: Option<MiddleScroll>,
+    /// The part of the offset `quantize` rounded off, which the next frame adds back so motion
+    /// smaller than a device pixel per frame still adds up.
+    remainder: Slot<Pixels>,
 }
 
 impl Scrollbar {
@@ -158,18 +170,23 @@ impl Scrollbar {
             seen: Pixels::ZERO,
             awake: false,
             hovered: false,
+            on_thumb: false,
             always_visible: false,
+            passive: false,
             track_inset: Pixels::ZERO,
+            edge_inset: THUMB_INSET,
             track_top: Pixels::ZERO,
             track_bottom: Pixels::ZERO,
             maximum: None,
             hover_guard: None,
             scroll_guard: None,
             linger: None,
+            fade: Sprung::at(0.),
             glide: Glide::default(),
             following: false,
             nudges: 0,
             middle_scroll: None,
+            remainder: Slot::new(Pixels::ZERO),
         }
     }
 
@@ -190,6 +207,26 @@ impl Scrollbar {
         self
     }
 
+    /// Makes the bar a mark of where the region is scrolled to, drawn only while it moves. It
+    /// never appears under the pointer and cannot be dragged or clicked, so it claims no strip
+    /// along the region's edge. The wheel and the middle button scroll the region as before.
+    pub fn passive(mut self) -> Self {
+        self.passive = true;
+        self
+    }
+
+    /// Switches the bar between [`Self::passive`] and one that can be hovered, dragged and
+    /// clicked, for a region that only sometimes has room for it.
+    pub fn set_passive(&mut self, passive: bool, cx: &mut Context<Self>) {
+        if self.passive != passive {
+            self.passive = passive;
+            self.hovered = false;
+            self.on_thumb = false;
+            self.pointed(cx);
+            cx.notify();
+        }
+    }
+
     pub fn paced(mut self, pace: f32) -> Self {
         self.glide.set_pace(pace);
         self
@@ -207,6 +244,13 @@ impl Scrollbar {
 
     pub fn track_inset(mut self, inset: Pixels) -> Self {
         self.track_inset = inset;
+        self
+    }
+
+    /// Stands the thumb `inset` in from the region's side edge instead of the usual distance,
+    /// for a region whose own padding already keeps it clear of the content.
+    pub fn edge_inset(mut self, inset: Pixels) -> Self {
+        self.edge_inset = inset;
         self
     }
 
@@ -249,10 +293,10 @@ impl Scrollbar {
         self.nudges
     }
 
-    /// Whether the pointer is parked on the bar. Fullscreen reads this to keep
+    /// Whether the pointer is parked on the bar while it shows. Fullscreen reads this to keep
     /// its chrome awake while the reader holds the scrollbar.
     pub fn hovered(&self) -> bool {
-        self.hovered
+        (self.hovered || self.on_thumb) && self.showing()
     }
 
     /// Records that the reader moved the view themselves. A precise scroll needs
@@ -262,7 +306,7 @@ impl Scrollbar {
         if let Some(list) = &self.list {
             self.glide.jump(list, list.scroll_px_offset_for_scrollbar());
             self.following = false;
-        } else if self.glide.stop_spring(&self.scroll) {
+        } else if self.glide.stop(&self.scroll) {
             self.following = false;
         }
         self.nudges = self.nudges.wrapping_add(1);
@@ -299,6 +343,11 @@ impl Scrollbar {
         self.following = true;
     }
 
+    /// Whether a glide, the reader's wheel or an aim, is still moving the region.
+    pub fn gliding(&self) -> bool {
+        self.glide.gliding()
+    }
+
     pub fn goal(&self) -> Pixels {
         match &self.list {
             Some(list) => self.glide.goal(list).y,
@@ -317,6 +366,35 @@ impl Scrollbar {
         match &self.list {
             Some(list) => self.glide.sync(list),
             None => self.glide.sync(&self.scroll),
+        }
+    }
+
+    /// Picks a glide back up whose frame request went missing. See [`Glide::revive`].
+    pub fn revive(&self, window: &mut Window) {
+        match &self.list {
+            Some(list) => self.glide.revive(list, window),
+            None => self.glide.revive(&self.scroll, window),
+        }
+    }
+
+    /// Rounds the region's offset to whole device pixels, so a header pinned against it holds
+    /// still. What the rounding takes off is added back on the next call, otherwise a touchpad
+    /// moving less than half a pixel per frame would stall and a fling would stop short of the top.
+    /// Both stay inside the scroll range, since gpui clamps a rounded offset past the far end
+    /// back to its fractional end and the remainder has to follow what is actually applied.
+    pub fn quantize(&self, window: &Window) {
+        let offset = self.scroll.offset();
+        let max = self.scroll.max_offset().y;
+        // Before the first layout there is no range yet, so only the top is a bound.
+        let bounded = |y: Pixels| match max > Pixels::ZERO {
+            true => y.clamp(-max, Pixels::ZERO),
+            false => y.min(Pixels::ZERO),
+        };
+        let wanted = bounded(offset.y + self.remainder.get());
+        let placed = bounded(crate::metrics::snapped(wanted, window));
+        self.remainder.set(wanted - placed);
+        if placed != offset.y {
+            self.scroll.set_offset(point(offset.x, placed));
         }
     }
 
@@ -473,12 +551,17 @@ impl Scrollbar {
         self.hover_guard = Some(Rc::new(guard));
     }
 
+    /// Shows the bar and lets it fade out once it has rested for `LINGER`. A bar under the
+    /// pointer stays, and the pointer leaving it starts the rest over.
     fn wake(&mut self, cx: &mut Context<Self>) {
         self.awake = true;
         cx.notify();
         self.linger = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(LINGER).await;
             this.update(cx, |this, cx| {
+                if this.hovered() {
+                    return;
+                }
                 this.awake = false;
                 cx.notify();
             })
@@ -486,11 +569,24 @@ impl Scrollbar {
         }));
     }
 
+    /// Answers the pointer coming onto the bar or leaving it. It holds a bar that shows, even one
+    /// already fading out, and leaving starts its rest over, but it never brings up a hidden one.
+    fn pointed(&mut self, cx: &mut Context<Self>) {
+        if self.showing() {
+            self.wake(cx);
+        }
+    }
+
+    /// Whether the bar can be seen, counting one that is still fading out.
+    fn showing(&self) -> bool {
+        self.always_visible || self.awake || self.fade.position() > 0.
+    }
+
     fn moved(&mut self, offset: Pixels, cx: &mut Context<Self>) {
         if let Some(list) = &self.list {
             self.glide.jump(list, list.scroll_px_offset_for_scrollbar());
             self.following = false;
-        } else if self.glide.stop_spring(&self.scroll) {
+        } else if self.glide.stop(&self.scroll) {
             self.following = false;
         }
         self.nudges = self.nudges.wrapping_add(1);
@@ -555,7 +651,8 @@ pub fn update_middle_scroll(position: Point<Pixels>, window: &mut Window, cx: &m
 }
 
 impl Render for Scrollbar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.revive(window);
         let target = self.target();
         let viewport = target.viewport();
         let hidden = self.maximum.unwrap_or_else(|| target.hidden());
@@ -584,19 +681,56 @@ impl Render for Scrollbar {
             .max(Pixels::ZERO);
         let thumb = (track * (viewport / content)).max(MIN_THUMB).min(track);
         let travel = track - thumb;
-        let resting = match self.always_visible || self.awake || self.hovered {
-            true => RESTING,
-            false => IDLE,
+        let shown = match self.always_visible {
+            true => 1.,
+            false => {
+                let target = f32::from(u8::from(self.awake));
+                let config = spring(paced(FADE).as_secs_f32(), 0.);
+                self.fade.follow(target, config, FADE_REST, window, cx)
+            }
         };
+        let resting = RESTING * shown;
 
         let jump = target.clone();
         let drag = target.clone();
         let started = target.clone();
-        let released = target;
         let owner = cx.entity_id();
+        let bar = cx.weak_entity();
         let hover_guard = self.hover_guard.clone();
         let anchor = self.middle_scroll.map(|middle| middle.origin);
         let marker = theme.metrics.control;
+        let mark = anchor.map(|anchor| {
+            deferred(
+                anchored()
+                    .position(anchor)
+                    .offset(point(-marker / 2., -marker / 2.))
+                    .child(
+                        div()
+                            .size(marker)
+                            .child(img(icons::path(MIDDLE_SCROLL_MARKER)).size_full()),
+                    ),
+            )
+        });
+
+        if self.passive {
+            return div()
+                .absolute()
+                .top(self.track_inset + self.track_top)
+                .right(self.edge_inset)
+                .w(BAR)
+                .h(track)
+                .child(
+                    div()
+                        .absolute()
+                        .top(travel * progress)
+                        .w(BAR)
+                        .h(thumb)
+                        .rounded_full()
+                        .bg(theme.muted_foreground.opacity(resting)),
+                )
+                .children(mark)
+                .into_any_element();
+        }
 
         div()
             // The entity id keeps every bar distinct, since ids alone would
@@ -615,7 +749,7 @@ impl Render for Scrollbar {
             .h(track)
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.hovered = *hovered;
-                this.wake(cx);
+                this.pointed(cx);
                 if let Some(guard) = hover_guard.as_ref() {
                     guard(*hovered, window.window_handle(), cx);
                 }
@@ -640,13 +774,12 @@ impl Render for Scrollbar {
                     .id(("scrollbar-thumb", cx.entity_id()))
                     .absolute()
                     .top(travel * progress)
-                    .right(THUMB_INSET + REACH)
+                    .right(self.edge_inset + REACH)
                     .w(BAR)
                     .h(thumb)
                     .rounded_full()
                     .bg(theme.muted_foreground.opacity(resting))
-                    .hover(move |style| style.bg(theme.muted_foreground.opacity(ACTIVE)))
-                    .cursor_pointer()
+                    .when(shown > 0., |thumb| thumb.cursor_pointer())
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
@@ -659,13 +792,13 @@ impl Render for Scrollbar {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener({
-                            let released = released.clone();
+                            let released = target.clone();
                             move |_, _, _, _| released.drag_ended()
                         }),
                     )
                     .on_mouse_up_out(
                         MouseButton::Left,
-                        cx.listener(move |_, _, _, _| released.drag_ended()),
+                        cx.listener(move |_, _, _, _| target.drag_ended()),
                     )
                     .on_drag(
                         Grab {
@@ -693,20 +826,17 @@ impl Render for Scrollbar {
                             drag.set_offset(clamped);
                             this.moved(clamped, cx);
                         }),
-                    ),
+                    )
+                    .glowed(theme.muted_foreground.opacity(ACTIVE * shown))
+                    .on_hover(move |hovered, _, cx| {
+                        bar.update(cx, |this, cx| {
+                            this.on_thumb = *hovered;
+                            this.pointed(cx);
+                        })
+                        .ok();
+                    }),
             )
-            .when_some(anchor, |bar, anchor| {
-                bar.child(deferred(
-                    anchored()
-                        .position(anchor)
-                        .offset(point(-marker / 2., -marker / 2.))
-                        .child(
-                            div()
-                                .size(marker)
-                                .child(img(icons::path(MIDDLE_SCROLL_MARKER)).size_full()),
-                        ),
-                ))
-            })
+            .children(mark)
             .into_any_element()
     }
 }

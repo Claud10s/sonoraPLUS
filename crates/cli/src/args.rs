@@ -11,8 +11,9 @@ use clap::{
 use clap_complete::Shell;
 
 use crate::commands::{
-    CommandType, Format, Item, Kind, Level, Local, PlaybackCommand, ProviderCommand, QueueCommand,
-    Repeat, Request, SearchQuery, SessionCommand, Switch, Time, Watch,
+    CommandType, Format, Item, Kind, Level, Local, PlaybackCommand, PlaylistCommand,
+    ProviderCommand, QueueCommand, Repeat, Request, SearchQuery, SessionCommand, Switch, Time,
+    Watch,
 };
 use crate::item;
 
@@ -53,6 +54,17 @@ impl Refusal {
     }
 }
 
+/// Edits of the play order, available under `sonora queue`.
+#[derive(Subcommand)]
+enum QueueEdit {
+    /// Remove an upcoming row by the `uid` printed in `sonora queue --json`.
+    Remove { uid: String },
+    /// Move an upcoming row to a gap in the upcoming queue.
+    Move { uid: String, gap: usize },
+    /// Drop everything queued after the current track.
+    Clear,
+}
+
 #[derive(Subcommand)]
 enum Sub {
     /// Resume playback, or play files, links or the best hit of a search now.
@@ -89,14 +101,30 @@ enum Sub {
         #[arg(long)]
         position: bool,
     },
+    /// Print or edit the queue: what played, what plays and what follows.
+    Queue {
+        #[command(subcommand)]
+        edit: Option<QueueEdit>,
+    },
+    /// Print the lyrics of the current track, without looking any up.
+    Lyrics,
     /// Print the volume, or set it: `50`, `+5`, `-5`.
     Volume {
         /// A level from 0 to 100, or a step from the current one.
         #[arg(allow_negative_numbers = true, value_parser = level)]
         level: Option<Level>,
     },
+    /// Print whether playback is muted, or switch it.
+    Mute { switch: Option<SwitchArg> },
     /// Print shuffle, or switch it.
     Shuffle { switch: Option<SwitchArg> },
+    /// Print the current track's favorite state, or change it.
+    Like { switch: Option<SwitchArg> },
+    /// List or change the listener's playlists.
+    Playlist {
+        #[command(subcommand)]
+        action: PlaylistArg,
+    },
     /// Print repeat, or set it.
     Repeat { repeat: Option<RepeatArg> },
     /// Queue files or links after the tracks queued by hand.
@@ -110,6 +138,10 @@ enum Sub {
         items: Vec<Item>,
         #[command(flatten)]
         searched: Searched,
+        /// Queue at this 1-based position: 1 plays next, 2 leaves one track ahead. Suggested
+        /// tracks do not count.
+        #[arg(long, allow_hyphen_values = true, value_parser = position)]
+        at: Option<usize>,
     },
     /// Queue files or links right after the current track.
     PlayNext {
@@ -152,6 +184,45 @@ enum Sub {
     Completions { shell: Shell },
 }
 
+/// Edits of the listener's playlists, available under `sonora playlist`.
+#[derive(Subcommand)]
+enum PlaylistArg {
+    /// List the playlists in the library.
+    List,
+    /// Create a playlist, optionally filled with track ids.
+    Create {
+        name: String,
+        /// Track ids to put in the new playlist.
+        #[arg(long, num_args = 1..)]
+        tracks: Vec<String>,
+        /// Create in the local library instead of on the current provider.
+        #[arg(long)]
+        local: bool,
+    },
+    /// Rename a playlist.
+    Rename { id: String, name: String },
+    /// Set whether a playlist is public.
+    Public {
+        id: String,
+        #[arg(action = ArgAction::Set, value_parser = visibility)]
+        public: bool,
+    },
+    /// Add track ids to a playlist.
+    Add {
+        id: String,
+        #[arg(required = true)]
+        tracks: Vec<String>,
+    },
+    /// Drop every copy of the track ids from a playlist.
+    Remove {
+        id: String,
+        #[arg(required = true)]
+        tracks: Vec<String>,
+    },
+    /// Delete a playlist.
+    Delete { id: String },
+}
+
 /// What `sonora session` does with a Sonora Session.
 #[derive(Subcommand)]
 enum SessionSub {
@@ -185,18 +256,22 @@ struct Searched {
         requires = "search"
     )]
     kind: KindArg,
+    /// Search the local library instead of the current provider.
+    #[arg(short = 'l', long = "local", requires = "search")]
+    local: bool,
 }
 
 impl Searched {
     /// The items to play or queue: the search when one was given, else the files and links.
     fn or(self, items: Vec<Item>) -> Vec<Item> {
-        match self.search {
-            Some(words) => vec![Item::Search {
-                text: words.join(" "),
-                kind: self.kind.into(),
-            }],
-            None => items,
-        }
+        let Some(words) = self.search else {
+            return items;
+        };
+        let (text, kind) = (words.join(" "), self.kind.into());
+        vec![match self.local {
+            true => Item::Local { text, kind },
+            false => Item::Search { text, kind },
+        }]
     }
 }
 
@@ -294,11 +369,47 @@ fn into_command(args: Args, line: &mut Command) -> Result<CommandType, clap::Err
         Sub::Prev => play(PlaybackCommand::Previous),
         Sub::Seek { point } => play(point),
         Sub::Current => play(PlaybackCommand::CurrentTrack),
+        Sub::Queue { edit } => match edit {
+            None => Request::Queue(QueueCommand::Snapshot),
+            Some(QueueEdit::Remove { uid }) => Request::Queue(QueueCommand::Remove { uid }),
+            Some(QueueEdit::Move { uid, gap }) => Request::Queue(QueueCommand::Move { uid, gap }),
+            Some(QueueEdit::Clear) => Request::Queue(QueueCommand::ClearUpcoming),
+        },
+        Sub::Lyrics => Request::Lyrics,
         Sub::Watch { position } => Request::Watch(Watch { position }),
         Sub::Volume { level } => play(PlaybackCommand::Volume(level)),
+        Sub::Mute { switch } => play(PlaybackCommand::Mute(switch.map(Switch::from))),
         Sub::Shuffle { switch } => play(PlaybackCommand::Shuffle(switch.map(Switch::from))),
+        Sub::Like { switch } => Request::Like(switch.map(Switch::from)),
+        Sub::Playlist { action } => Request::Playlists(match action {
+            PlaylistArg::List => PlaylistCommand::List,
+            PlaylistArg::Create {
+                name,
+                tracks,
+                local,
+            } => PlaylistCommand::Create {
+                name,
+                tracks,
+                local,
+            },
+            PlaylistArg::Rename { id, name } => PlaylistCommand::Rename { id, name },
+            PlaylistArg::Public { id, public } => PlaylistCommand::Visibility { id, public },
+            PlaylistArg::Add { id, tracks } => PlaylistCommand::AddTracks { id, tracks },
+            PlaylistArg::Remove { id, tracks } => PlaylistCommand::RemoveTracks { id, tracks },
+            PlaylistArg::Delete { id } => PlaylistCommand::Delete { id },
+        }),
         Sub::Repeat { repeat } => play(PlaybackCommand::Repeat(repeat.map(Repeat::from))),
-        Sub::Add { items, searched } => Request::Queue(QueueCommand::Add(searched.or(items))),
+        Sub::Add {
+            items,
+            searched,
+            at,
+        } => {
+            let items = searched.or(items);
+            match at {
+                Some(position) => Request::Queue(QueueCommand::At { items, position }),
+                None => Request::Queue(QueueCommand::Add(items)),
+            }
+        }
         Sub::PlayNext { items, searched } => {
             Request::Queue(QueueCommand::PlayNext(searched.or(items)))
         }
@@ -430,6 +541,25 @@ fn clock(text: &str) -> Option<u64> {
     (count <= 3).then_some(seconds)
 }
 
+/// Playlist visibility as `on` or `off`.
+fn visibility(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("visibility must be on or off".to_owned()),
+    }
+}
+
+/// A 1-based position in the upcoming queue: 1 puts the item right after the playing track.
+fn position(text: &str) -> Result<usize, String> {
+    let value: usize = text
+        .parse()
+        .map_err(|_| "position must be a positive number".to_owned())?;
+    (value > 0)
+        .then_some(value)
+        .ok_or_else(|| "position must be at least 1".to_owned())
+}
+
 /// An item to queue as typed: an address goes as it is, a path has to name a file here.
 fn queued(text: &str) -> Result<Item, String> {
     if item::is_address(text) {
@@ -446,4 +576,273 @@ fn queued(text: &str) -> Result<Item, String> {
 /// that names no file here and is no address.
 fn is_typo(item: &str) -> bool {
     !item.contains(['/', '\\', ':', '.']) && !Path::new(item).exists()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> CommandType {
+        let args: Vec<OsString> = std::iter::once("sonora")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect();
+        match parse(args, "0.0.0") {
+            Ok(command) => command,
+            Err(_) => panic!("arguments should parse"),
+        }
+    }
+
+    #[test]
+    fn queue_reads_as_a_snapshot_request() {
+        let CommandType::Remote(request, format) = parsed(&["queue"]) else {
+            panic!("`sonora queue` should ask the running Sonora");
+        };
+        assert_eq!(request, Request::Queue(QueueCommand::Snapshot));
+        assert_eq!(format, Format::Text);
+        assert!(!request.streams());
+    }
+
+    #[test]
+    fn queue_json_keeps_the_snapshot_request() {
+        let CommandType::Remote(request, format) = parsed(&["queue", "--json"]) else {
+            panic!("`sonora queue --json` should ask the running Sonora");
+        };
+        assert_eq!(request, Request::Queue(QueueCommand::Snapshot));
+        assert_eq!(format, Format::Json);
+    }
+
+    #[test]
+    fn queue_edits_map_to_control_requests() {
+        for (args, command) in [
+            (
+                &["queue", "remove", "row-3"][..],
+                QueueCommand::Remove {
+                    uid: "row-3".to_owned(),
+                },
+            ),
+            (
+                &["queue", "move", "row-3", "2"][..],
+                QueueCommand::Move {
+                    uid: "row-3".to_owned(),
+                    gap: 2,
+                },
+            ),
+            (&["queue", "clear"][..], QueueCommand::ClearUpcoming),
+        ] {
+            let CommandType::Remote(request, _) = parsed(args) else {
+                panic!("a queue edit should ask the running Sonora");
+            };
+            assert_eq!(request, Request::Queue(command));
+        }
+    }
+
+    #[test]
+    fn lyrics_reads_as_a_read_only_request_in_both_formats() {
+        for (args, expected) in [
+            (&["lyrics"][..], Format::Text),
+            (&["lyrics", "--json"], Format::Json),
+        ] {
+            let CommandType::Remote(request, format) = parsed(args) else {
+                panic!("`sonora lyrics` should ask the running Sonora");
+            };
+            assert_eq!(request, Request::Lyrics);
+            assert_eq!(format, expected);
+            assert!(!request.streams());
+        }
+    }
+
+    #[test]
+    fn mute_reads_and_changes_playback_in_both_formats() {
+        for (args, switch, format) in [
+            (&["mute"][..], None, Format::Text),
+            (&["mute", "on"][..], Some(Switch::On), Format::Text),
+            (&["mute", "off"][..], Some(Switch::Off), Format::Text),
+            (&["mute", "toggle"][..], Some(Switch::Toggle), Format::Text),
+            (&["mute", "--json"][..], None, Format::Json),
+        ] {
+            let CommandType::Remote(actual, actual_format) = parsed(args) else {
+                panic!("`sonora mute` should ask the running Sonora");
+            };
+            assert_eq!(actual, Request::Playback(PlaybackCommand::Mute(switch)));
+            assert_eq!(actual_format, format);
+        }
+    }
+
+    #[test]
+    fn like_reads_and_changes_the_current_favorite() {
+        for (args, request, format) in [
+            (&["like"][..], Request::Like(None), Format::Text),
+            (
+                &["like", "on"][..],
+                Request::Like(Some(Switch::On)),
+                Format::Text,
+            ),
+            (
+                &["like", "off"][..],
+                Request::Like(Some(Switch::Off)),
+                Format::Text,
+            ),
+            (
+                &["like", "toggle"][..],
+                Request::Like(Some(Switch::Toggle)),
+                Format::Text,
+            ),
+            (&["like", "--json"][..], Request::Like(None), Format::Json),
+        ] {
+            let CommandType::Remote(actual, actual_format) = parsed(args) else {
+                panic!("`sonora like` should ask the running Sonora");
+            };
+            assert_eq!(actual, request);
+            assert_eq!(actual_format, format);
+        }
+    }
+
+    #[test]
+    fn mute_rejects_an_unknown_switch() {
+        let args = ["sonora", "mute", "perhaps"].map(OsString::from);
+        assert!(parse(args.to_vec(), "0.0.0").is_err());
+    }
+
+    #[test]
+    fn like_rejects_an_unknown_switch() {
+        let args = ["sonora", "like", "perhaps"].map(OsString::from);
+        assert!(parse(args.to_vec(), "0.0.0").is_err());
+    }
+
+    #[test]
+    fn add_places_a_search_at_a_chosen_position() {
+        let CommandType::Remote(request, _) = parsed(&["add", "--at", "3", "-s", "daft", "punk"])
+        else {
+            panic!("a search should ask the running Sonora");
+        };
+        assert_eq!(
+            request,
+            Request::Queue(QueueCommand::At {
+                items: vec![Item::Search {
+                    text: "daft punk".to_owned(),
+                    kind: Kind::Song,
+                }],
+                position: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn add_refuses_a_position_below_one() {
+        for at in ["0", "-1", "not-a-number"] {
+            let args = ["sonora", "add", "--at", at, "-s", "queen"].map(OsString::from);
+            assert!(parse(args.to_vec(), "0.0.0").is_err(), "position: {at}");
+        }
+    }
+
+    #[test]
+    fn playlist_actions_map_to_control_requests() {
+        for (args, command) in [
+            (&["playlist", "list"][..], PlaylistCommand::List),
+            (
+                &["playlist", "create", "Road trip"][..],
+                PlaylistCommand::Create {
+                    name: "Road trip".to_owned(),
+                    tracks: Vec::new(),
+                    local: false,
+                },
+            ),
+            (
+                &[
+                    "playlist", "create", "Local", "--local", "--tracks", "a", "b",
+                ][..],
+                PlaylistCommand::Create {
+                    name: "Local".to_owned(),
+                    tracks: vec!["a".to_owned(), "b".to_owned()],
+                    local: true,
+                },
+            ),
+            (
+                &["playlist", "rename", "p1", "New name"][..],
+                PlaylistCommand::Rename {
+                    id: "p1".to_owned(),
+                    name: "New name".to_owned(),
+                },
+            ),
+            (
+                &["playlist", "public", "p1", "on"][..],
+                PlaylistCommand::Visibility {
+                    id: "p1".to_owned(),
+                    public: true,
+                },
+            ),
+            (
+                &["playlist", "add", "p1", "t1", "t2"][..],
+                PlaylistCommand::AddTracks {
+                    id: "p1".to_owned(),
+                    tracks: vec!["t1".to_owned(), "t2".to_owned()],
+                },
+            ),
+            (
+                &["playlist", "remove", "p1", "t1"][..],
+                PlaylistCommand::RemoveTracks {
+                    id: "p1".to_owned(),
+                    tracks: vec!["t1".to_owned()],
+                },
+            ),
+            (
+                &["playlist", "delete", "p1"][..],
+                PlaylistCommand::Delete {
+                    id: "p1".to_owned(),
+                },
+            ),
+        ] {
+            let CommandType::Remote(request, _) = parsed(args) else {
+                panic!("a playlist action should ask the running Sonora");
+            };
+            assert_eq!(request, Request::Playlists(command));
+        }
+    }
+
+    #[test]
+    fn playlist_public_refuses_other_words() {
+        let args = ["sonora", "playlist", "public", "p1", "perhaps"].map(OsString::from);
+        assert!(parse(args.to_vec(), "0.0.0").is_err());
+    }
+
+    #[test]
+    fn local_search_plays_or_queues_a_local_match() {
+        let local = |text: &str, kind| Item::Local {
+            text: text.to_owned(),
+            kind,
+        };
+        for (args, request) in [
+            (
+                &["play", "-s", "one", "more", "time", "--local"][..],
+                QueueCommand::Play(vec![local("one more time", Kind::Song)]),
+            ),
+            (
+                &["add", "-l", "-t", "album", "-s", "dark", "side"][..],
+                QueueCommand::Add(vec![local("dark side", Kind::Album)]),
+            ),
+            (
+                &["play-next", "--local", "-t", "playlist", "-s", "mix"][..],
+                QueueCommand::PlayNext(vec![local("mix", Kind::Playlist)]),
+            ),
+            (
+                &["play", "-t", "artist", "-s", "queen"][..],
+                QueueCommand::Play(vec![Item::Search {
+                    text: "queen".to_owned(),
+                    kind: Kind::Artist,
+                }]),
+            ),
+        ] {
+            let CommandType::Remote(actual, _) = parsed(args) else {
+                panic!("a search should ask the running Sonora");
+            };
+            assert_eq!(actual, Request::Queue(request));
+        }
+    }
+
+    #[test]
+    fn local_needs_a_search() {
+        let args = ["sonora", "play", "--local"].map(OsString::from);
+        assert!(parse(args.to_vec(), "0.0.0").is_err());
+    }
 }

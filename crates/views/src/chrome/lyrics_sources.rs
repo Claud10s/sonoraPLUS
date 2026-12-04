@@ -36,7 +36,7 @@ pub(crate) fn lyrics_sources(
     let label = state.current().map_or_else(
         || t!("lyrics-select-source"),
         |hit| match hit.source {
-            music::lyrics::LOCAL => t!("lyrics-source-local"),
+            lyrics::LOCAL => t!("lyrics-source-local"),
             state::PERSONAL_LYRICS => t!("book-personal-source", source = &personal_source),
             _ => t!("lyrics-source", source = hit.source),
         },
@@ -66,7 +66,7 @@ pub(crate) fn lyrics_sources(
                 _ => t!("lyrics-kind-plain"),
             };
             let source = match hit.source {
-                music::lyrics::LOCAL => t!("lyrics-source-local"),
+                lyrics::LOCAL => t!("lyrics-source-local"),
                 state::PERSONAL_LYRICS => t!("book-personal-source", source = &personal_source),
                 _ => hit.source.into(),
             };

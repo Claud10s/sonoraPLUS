@@ -177,7 +177,7 @@ impl LyricsMonitor {
             .data
             .current(&key)
             .map(|r| r.sheet.clone());
-        self.load(sheet.unwrap_or_else(|| Sheet::plain("")), cx);
+        self.load(sheet.unwrap_or_else(|| lyrics::plain("")), cx);
     }
 
     fn load(&mut self, sheet: Sheet, cx: &mut Context<Self>) {
@@ -334,7 +334,7 @@ impl LyricsMonitor {
             .collect();
         anyhow::ensure!(!lines.is_empty(), "empty draft");
         if plain || lines.iter().all(|l| l.time.read(cx).text().is_empty()) {
-            return Ok(Sheet::plain(
+            return Ok(lyrics::plain(
                 lines
                     .iter()
                     .map(|l| l.text.read(cx).text())
@@ -1260,7 +1260,7 @@ fn stamp(at: Duration) -> String {
     )
 }
 fn parse_stamp(text: &str) -> anyhow::Result<Duration> {
-    music::lyrics::lrc::stamp_of(text.trim()).ok_or_else(|| anyhow::anyhow!("invalid timestamp"))
+    lyrics::lrc::stamp_of(text.trim()).ok_or_else(|| anyhow::anyhow!("invalid timestamp"))
 }
 
 fn date(seconds: u64) -> gpui::SharedString {

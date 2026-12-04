@@ -92,17 +92,24 @@ pub(in crate::screens::settings) fn preview(
         .playback
         .read(cx)
         .track()
-        .and_then(|track| track.id.as_deref())
-        .and_then(|id| session.slug_for(id))
+        .and_then(|track| track.id.as_ref())
+        .and_then(|id| session.track_slug(id))
         .or_else(|| session.provider_slug());
     let name = view
         .playback
         .read(cx)
         .track()
-        .and_then(|track| track.id.as_deref())
+        .and_then(|track| track.id.as_ref())
         .and_then(|id| session.provider_for(id))
         .map(|provider| provider.name())
         .or_else(|| session.provider_name());
+
+    // Soloist plays Spotify to the system itself, so the path ends with it rather than with
+    // Sonora's equalizer, resampler and device
+    let direct = match &track {
+        Some(track) => track.direct,
+        None => view.soloist_plays(cx),
+    };
 
     let mut steps = Vec::new();
     steps.push(Step {
@@ -117,7 +124,6 @@ pub(in crate::screens::settings) fn preview(
     let normalised = match track.as_ref().map(|track| track.normalisation) {
         Some(Normalisation::Off) => None,
         Some(Normalisation::Gain(db)) => Some(Some(db)),
-        Some(Normalisation::Limited) => Some(None),
         None => view.settings.read(cx).normalisation().then_some(None),
     };
     if let Some(gain) = normalised {
@@ -125,10 +131,18 @@ pub(in crate::screens::settings) fn preview(
             icon: "icons/gauge.svg",
             tint: None,
             label: t!("settings-signal-normalized"),
-            detail: gain.map(|db| t!("settings-signal-gain", db = signed(db))),
+            detail: gain.map(|db| t!("unit-db", value = signed(db))),
         });
     }
-    if view.equalizer.read(cx).enabled() {
+    if direct {
+        steps.push(Step {
+            icon: "icons/headphones.svg",
+            tint: None,
+            label: t!("settings-signal-soloist"),
+            detail: None,
+        });
+    }
+    if view.equalizer.read(cx).enabled() && !direct {
         steps.push(Step {
             icon: "icons/sliders-horizontal.svg",
             tint: None,
@@ -145,7 +159,7 @@ pub(in crate::screens::settings) fn preview(
         });
     }
     let outputs = view.outputs.read(cx);
-    let device = outputs.current();
+    let device = outputs.current().filter(|_| !direct);
     steps.push(Step {
         icon: "icons/speaker.svg",
         tint: None,
@@ -170,18 +184,21 @@ pub(in crate::screens::settings) fn preview(
         .role(Role::List)
         .aria_label(t!("settings-signal-path"))
         .flex()
-        .items_center()
+        // every step stands as tall as the tallest, the one with a figure under its name
+        .items_stretch()
         .gap_2()
         .w_full();
     for (index, step) in steps.into_iter().enumerate() {
         row = row.child(node(step, (index, count), cx));
         if index + 1 < count {
             row = row.child(
-                svg()
-                    .path(icons::path("icons/chevron-right.svg"))
-                    .size(CHEVRON)
-                    .flex_none()
-                    .text_color(theme.muted_foreground.opacity(CHEVRON_STRENGTH)),
+                div().flex().flex_none().items_center().child(
+                    svg()
+                        .path(icons::path("icons/chevron-right.svg"))
+                        .size(CHEVRON)
+                        .flex_none()
+                        .text_color(theme.muted_foreground.opacity(CHEVRON_STRENGTH)),
+                ),
             );
         }
     }
@@ -220,8 +237,10 @@ pub(in crate::screens::settings) fn preview(
     )
 }
 
-/// One step as a small tile: the icon over what it is, with its figure under that. Screen readers
-/// hear it as one item of the path, named by what it is and described by its figure.
+/// One step as a small tile: the icon over what it is, with its figure under that when it has
+/// one. The tiles share the row's width equally and what a tile holds sits in its middle, so a
+/// step with no figure does not leave a gap at its foot. Screen readers hear it as one item of
+/// the path, named by what it is and described by its figure.
 fn node(step: Step, (index, count): (usize, usize), cx: &gpui::App) -> Stateful<Div> {
     let theme = cx.theme();
 
@@ -234,11 +253,12 @@ fn node(step: Step, (index, count): (usize, usize), cx: &gpui::App) -> Stateful<
         })
         .aria_position_in_set(index + 1)
         .aria_size_of_set(count)
-        .flex_auto()
+        .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
         .items_center()
+        .justify_center()
         .gap_1()
         .py_3()
         .px_2()
@@ -261,15 +281,17 @@ fn node(step: Step, (index, count): (usize, usize), cx: &gpui::App) -> Stateful<
                 .font_weight(FontWeight::MEDIUM)
                 .child(step.label),
         )
-        .child(
-            div()
-                .max_w_full()
-                .truncate()
-                .text_size(theme.text(Text::Tiny))
-                .text_color(theme.muted_foreground)
-                .font_features(tabular())
-                .child(step.detail.unwrap_or_else(|| "\u{a0}".into())),
-        )
+        .when_some(step.detail, |tile, detail| {
+            tile.child(
+                div()
+                    .max_w_full()
+                    .truncate()
+                    .text_size(theme.text(Text::Tiny))
+                    .text_color(theme.muted_foreground)
+                    .font_features(tabular())
+                    .child(detail),
+            )
+        })
 }
 
 /// What the source step says of the track playing: its rate, then the bit rate a lossy stream
@@ -282,7 +304,7 @@ fn source(rate_hz: u32, encoding: Option<Encoding>) -> SharedString {
             | Encoding::Vorbis { kbps }
             | Encoding::Mp3 { kbps }
             | Encoding::Opus { kbps },
-        ) => Some(t!("settings-signal-kbps", kbps = i64::from(kbps))),
+        ) => Some(t!("unit-kbps", value = i64::from(kbps))),
         Some(Encoding::Flac { depth, .. } | Encoding::Alac { depth } | Encoding::Pcm { depth }) => {
             Some(t!("settings-signal-bits", depth = i64::from(depth)))
         }
@@ -300,7 +322,7 @@ fn source(rate_hz: u32, encoding: Option<Encoding>) -> SharedString {
 
 /// A rate as the steps show it, 44.1 kHz.
 fn rate(rate: u32) -> SharedString {
-    t!("settings-signal-khz", khz = khz(rate))
+    t!("unit-khz", value = khz(rate))
 }
 
 /// A rate in kilohertz, 44.1 rather than 44.100.

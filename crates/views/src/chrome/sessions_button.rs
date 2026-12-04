@@ -4,11 +4,13 @@ use i18n::t;
 use input::ShowMembers;
 use music::connect::{DeviceKind, Elsewhere};
 use state::{Devices, Listening, Sonora};
-use ui::{ActiveTheme as _, Menu, MenuItem, Picker, Popovers, SubmenuState};
+use ui::{ActiveTheme as _, Menu, MenuItem, Picker, Popovers, Spin, Spinner, SubmenuState, Text};
 
 use crate::chrome::jam;
 use crate::chrome::members::gathered;
 
+/// The key of the button's popover among the popovers it belongs to.
+const KEY: &str = "sessions";
 /// How many faces the Members item shows, and how much of a small control each one fills.
 const MEMBER_FACES: usize = 3;
 const MEMBER_FACE: f32 = 0.7;
@@ -23,6 +25,8 @@ pub(crate) struct SessionsButton {
     popovers: Popovers,
     /// The Spotify Jams submenu, kept between frames so it stays open under the pointer.
     jams: SubmenuState,
+    /// Turns the button's icon while playback is being handed to another device.
+    spin: Spin,
 }
 
 impl SessionsButton {
@@ -37,36 +41,73 @@ impl SessionsButton {
             listening,
             popovers: Popovers::default(),
             jams: SubmenuState::default(),
+            spin: Spin::default(),
         }
     }
 
-    /// The account's other devices, with the one that plays marked.
+    /// Whether the button's menu is open.
+    pub fn open(&self) -> bool {
+        self.popovers.shows(KEY)
+    }
+
+    /// The account's other devices, with the one that plays marked. The paired Soloist player is
+    /// this computer, so it never shows among them.
     fn connect_items(&self, elsewhere: Option<&Elsewhere>, cx: &App) -> Vec<MenuItem> {
         let state = self.devices.read(cx);
+        let theme = cx.theme();
+        let connecting = state.connecting();
         let devices = self.devices.clone();
 
-        let mut items = vec![
-            MenuItem::new("device-here", t!("devices-this-computer"))
-                .icon(icon(DeviceKind::Computer))
-                .selected(elsewhere.is_none())
-                .on_click({
-                    let devices = devices.clone();
-                    move |_, _, cx| devices.read(cx).transfer_here()
-                }),
-        ];
+        let mut items = Vec::new();
+        if state.observes() {
+            // Soloist plays as this computer, so it is only offered to bring playback back here
+            if elsewhere.is_some() {
+                items.push(
+                    MenuItem::new("device-here", t!("devices-this-computer"))
+                        .icon(icon(DeviceKind::Computer))
+                        .on_click({
+                            let devices = devices.clone();
+                            move |_, _, cx| devices.update(cx, |devices, cx| devices.take_back(cx))
+                        }),
+                );
+            }
+        } else if state.can_transfer_here() {
+            items.push(
+                MenuItem::new("device-here", t!("devices-this-computer"))
+                    .icon(icon(DeviceKind::Computer))
+                    .selected(elsewhere.is_none())
+                    .on_click({
+                        let devices = devices.clone();
+                        move |_, _, cx| devices.update(cx, |devices, cx| devices.transfer_here(cx))
+                    }),
+            );
+        }
         for device in state.devices() {
             let id = device.id.clone();
             let playing = elsewhere.is_some_and(|elsewhere| elsewhere.device.id == device.id);
+            let pending = connecting == Some(device.id.as_str());
             items.push(
                 MenuItem::new(
                     SharedString::from(format!("device-{}", device.id)),
                     device.name.clone(),
                 )
                 .icon(icon(device.kind))
-                .selected(playing)
+                .selected(playing && !pending)
+                .when(pending, |item| {
+                    item.detail(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .text_size(theme.text(Text::Small))
+                            .child(t!("devices-connecting")),
+                    )
+                    .trailing(Spinner::new(SharedString::from(format!(
+                        "device-{}-connecting",
+                        device.id
+                    ))))
+                })
                 .on_click({
                     let devices = devices.clone();
-                    move |_, _, cx| devices.read(cx).transfer(&id)
+                    move |_, _, cx| devices.update(cx, |devices, cx| devices.transfer(&id, cx))
                 }),
             );
         }
@@ -107,10 +148,7 @@ impl SessionsButton {
                         },
                     )
                     .icon("icons/log-out.svg")
-                    .on_click({
-                        let devices = devices.clone();
-                        move |_, _, cx| devices.update(cx, |devices, cx| devices.leave(cx))
-                    }),
+                    .on_click(move |_, _, cx| devices.update(cx, |devices, cx| devices.leave(cx))),
                 );
             }
             None => {
@@ -125,11 +163,8 @@ impl SessionsButton {
                 entries.push(
                     MenuItem::new("jam-join", t!("devices-jam-join"))
                         .icon("icons/link.svg")
-                        .on_click({
-                            let devices = devices.clone();
-                            move |_, _, cx| {
-                                devices.update(cx, |devices, cx| devices.show_join(true, cx))
-                            }
+                        .on_click(move |_, _, cx| {
+                            devices.update(cx, |devices, cx| devices.show_join(true, cx))
                         }),
                 );
             }
@@ -158,7 +193,7 @@ impl SessionsButton {
             theme.metrics.control_small * MEMBER_FACE,
             0.,
             window,
-            theme,
+            &theme,
         );
         Some(
             MenuItem::new("members", t!("members-title"))
@@ -220,6 +255,12 @@ impl Render for SessionsButton {
             return div().into_any_element();
         }
 
+        // An item of the submenu closes the whole menu with the pointer still over it, which
+        // the submenu never hears of, so it would come back open the next time.
+        if !self.popovers.shows(KEY) {
+            self.jams.reset();
+        }
+
         let theme = *cx.theme();
         let elsewhere = state.elsewhere().cloned().filter(|_| connect);
         let together = listening.room().is_some();
@@ -230,7 +271,7 @@ impl Render for SessionsButton {
         if !items.is_empty() {
             items.push(MenuItem::separator("session-separator"));
         }
-        if connect {
+        if connect && state.jams() {
             items.push(self.jam_item(cx));
         }
         items.extend(self.members_item(window, cx));
@@ -239,19 +280,31 @@ impl Render for SessionsButton {
         // another device
         let busy = together || state.jam().is_some_and(|_| connect) || elsewhere.is_some();
 
-        // while another device plays, the button wears that device's icon
-        let glyph = elsewhere
-            .as_ref()
-            .map_or("icons/monitor-speaker.svg", |elsewhere| {
-                icon(elsewhere.device.kind)
-            });
-        Picker::icon("sessions", &self.popovers, glyph)
+        // while playback is handed to another device the button turns a loader, and otherwise
+        // wears the icon of the device that plays
+        let connecting = connect && state.connecting().is_some();
+        match connecting {
+            true => self.spin.start(),
+            false => self.spin.stop(),
+        }
+        let turn = self.spin.turn(window, cx);
+        // the loader stays until it has sprung back to rest, so no device icon turns
+        let glyph = match connecting || turn != 0. {
+            true => "icons/loader-circle.svg",
+            false => elsewhere
+                .as_ref()
+                .map_or("icons/monitor-speaker.svg", |elsewhere| {
+                    icon(elsewhere.device.kind)
+                }),
+        };
+        Picker::icon(KEY, &self.popovers, glyph)
             .tooltip_above("player-sessions")
             .tint(match busy {
                 true => theme.foreground,
                 false => theme.muted_foreground,
             })
             .when(busy, |picker| picker.status(theme.primary))
+            .turned(turn)
             .width(Picker::WIDE)
             .items(items)
             .into_any_element()

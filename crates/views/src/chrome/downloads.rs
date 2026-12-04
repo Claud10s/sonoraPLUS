@@ -11,8 +11,8 @@ use i18n::t;
 use router::{Destination, navigate};
 use state::{Active, Collection, Downloads, Pending, Sonora, Subject};
 use ui::{
-    ActiveTheme as _, ArrowRing, Artwork, Button, Menu, Picker, Popovers, Scrollbar, Scroller,
-    Text, Theme, faint,
+    ActiveTheme as _, ArrowRing, Artwork, Button, Glowing as _, Menu, Picker, Popovers, Scrollbar,
+    Scroller, Text, Theme, faint,
 };
 
 /// How tall the list of running downloads grows before it scrolls.
@@ -122,7 +122,7 @@ impl DownloadsButton {
                 subject: Subject::Song,
                 ..
             } => base("download-heading-songs".into())
-                .child(faint(cx).child(t!("downloads-songs")))
+                .child(faint(cx).child(t!("nav-songs")))
                 .into_any_element(),
             Row::Heading {
                 subject,
@@ -157,10 +157,11 @@ impl DownloadsButton {
                             .child(Artwork::new(cover.clone()).size(COVER).flex_none())
                             .child(
                                 faint(cx)
+                                    .id("download-name")
                                     .min_w_0()
                                     .truncate()
-                                    .hover(|this| this.text_color(theme.foreground))
-                                    .child(name.clone()),
+                                    .child(name.clone())
+                                    .glowed_text(theme.muted_foreground, theme.foreground),
                             )
                             .on_click(move |_, _, cx| {
                                 popovers.close();
@@ -190,7 +191,6 @@ impl DownloadsButton {
                     .aria_size_of_set(self.songs)
                     .rounded(theme.radius)
                     .cursor_pointer()
-                    .hover(|this| this.bg(theme.secondary_hover))
                     .child(div().flex_none().child(ring(&key, pending, &theme)))
                     .child(
                         div()
@@ -229,6 +229,7 @@ impl DownloadsButton {
                         navigate(Destination::Song(song.clone().into()), cx);
                         cx.refresh_windows();
                     })
+                    .glowed(theme.secondary_hover)
                     .into_any_element()
             }
         }
@@ -261,9 +262,16 @@ impl Render for DownloadsButton {
             .text_size(theme.text(Text::Small))
             .text_color(theme.muted_foreground)
             .child(format!("{}%", (remaining.share * 100.).floor() as usize))
-            .when_some(remaining.eta, |this, eta| {
-                let minutes = eta.as_secs().div_ceil(60).max(1) as usize;
-                this.child(t!("downloads-eta", minutes = minutes))
+            .map(|this| match (remaining.paused, remaining.eta) {
+                (Some(paused), _) => {
+                    let seconds = paused.as_secs().max(1) as usize;
+                    this.child(t!("downloads-paused", seconds = seconds))
+                }
+                (None, Some(eta)) => {
+                    let minutes = eta.as_secs().div_ceil(60).max(1) as usize;
+                    this.child(t!("downloads-eta", minutes = minutes))
+                }
+                (None, None) => this,
             });
         let menu = Menu::new("downloads-menu").w(WIDTH).header(
             div()

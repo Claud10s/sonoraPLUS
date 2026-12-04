@@ -1,11 +1,12 @@
 use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
-use music::Track;
+use music::{Track, TrackId};
 use tokio::sync::mpsc;
 
 use crate::{Cover, Io, Playback, PlaybackState, Queue, Repeat, Sonora, join};
@@ -29,6 +30,9 @@ const ARTWORK: &str = "artwork";
 /// How many covers the artwork folder keeps. The widget shows only the current track's, so the
 /// rest just save a download when the listener goes back.
 const KEPT_COVERS: usize = 32;
+/// How long a cover download may take before it is given up and logged, so a stalled request
+/// does not hang until the next track replaces it.
+const COVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Attached {
     _remote: Entity<Remote>,
@@ -84,12 +88,15 @@ pub struct Remote {
     playback: Entity<Playback>,
     cover: Entity<Cover>,
     io: Io,
-    shown: Option<String>,
+    shown: Option<TrackId>,
     source: Option<String>,
     /// The cover and length last handed to the widget, so a length that only arrives once
     /// the stream loads can be republished without dropping the cover already on show.
     art: Option<String>,
     length: Option<Duration>,
+    /// The title, artists and album last handed to the widget. A radio station renames its track
+    /// with every song it plays, under the same id.
+    named: Option<(String, String, String)>,
     reported: Option<PlaybackState>,
     at: Duration,
     /// When `at` was published, so the next position can be checked against steady playback.
@@ -121,6 +128,9 @@ impl Remote {
 
         cx.observe(&playback, |this, _, cx| this.publish(cx))
             .detach();
+        // the media controls show the position as it moves
+        let ticks = playback.read(cx).ticks().clone();
+        cx.observe(&ticks, |this, _, cx| this.publish(cx)).detach();
         cx.observe(&queue, |this, _, cx| this.publish(cx)).detach();
         // the album art resolves after the track it belongs to, so republish when it lands
         cx.observe(&cover, |this, _, cx| this.publish(cx)).detach();
@@ -134,6 +144,7 @@ impl Remote {
             source: None,
             art: None,
             length: None,
+            named: None,
             reported: None,
             at: Duration::ZERO,
             stamp: Instant::now(),
@@ -201,11 +212,11 @@ impl Remote {
         }
 
         let track = track.as_ref();
-        let id = track.and_then(|track| track.id.as_deref());
+        let id = track.and_then(|track| track.id.as_ref());
         let cover = track.and_then(|track| self.artwork_url(track, cx));
-        let moved = id != self.shown.as_deref();
+        let moved = id != self.shown.as_ref();
         if moved || cover != self.source.as_deref() {
-            self.shown = id.map(str::to_owned);
+            self.shown = id.cloned();
             self.source = cover.map(str::to_owned);
             self.artwork = None;
             let remote = cover.is_some_and(is_remote);
@@ -221,7 +232,16 @@ impl Remote {
                 self.artwork = Some(self.fetch_artwork(track, url, cx));
             }
         }
-        if track.map(|track| track.duration) != self.length {
+        let named = track.map(|track| {
+            (
+                track.name.clone(),
+                track.artists.clone(),
+                track.album.clone(),
+            )
+        });
+        let renamed = !moved && named != self.named;
+        self.named = named;
+        if renamed || track.map(|track| track.duration) != self.length {
             let art = self.art.take();
             self.describe(track, art.as_deref(), cx);
         }
@@ -279,7 +299,7 @@ impl Remote {
             let fetched = join(io.spawn(async move { artwork(&url).await })).await;
             let path = match fetched {
                 Ok(path) => path,
-                Err(error) => return log::debug!("remote: cannot fetch the cover: {error:#}"),
+                Err(error) => return log::warn!("remote: cannot fetch the cover: {error:#}"),
             };
             this.update(cx, |this, cx| {
                 let current = this.playback.read(cx).shown_track(cx);
@@ -299,8 +319,9 @@ fn is_remote(cover: &str) -> bool {
     cover.starts_with("http://") || cover.starts_with("https://")
 }
 
-/// The cached file for a cover url, downloaded on first sight. The bytes have to decode as an
-/// image before they are kept, so the widget never opens something it cannot draw.
+/// The cached file for a cover url, downloaded on first sight. The bytes have to open as an image
+/// of a format the widget draws before they are kept. Only the header is read for that, since
+/// nothing here needs the pixels.
 async fn artwork(url: &str) -> Result<PathBuf> {
     let dir = dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -325,7 +346,10 @@ async fn artwork(url: &str) -> Result<PathBuf> {
         }
     }
 
-    let bytes = reqwest::get(url)
+    let bytes = music::tls::client()
+        .get(url)
+        .timeout(COVER_TIMEOUT)
+        .send()
         .await
         .context("cannot request the cover")?
         .error_for_status()
@@ -334,7 +358,9 @@ async fn artwork(url: &str) -> Result<PathBuf> {
         .await
         .context("cannot read the cover")?;
     let format = image::guess_format(&bytes).context("cannot tell the cover format")?;
-    image::load_from_memory_with_format(&bytes, format).context("cannot decode the cover")?;
+    image::ImageReader::with_format(Cursor::new(&bytes), format)
+        .into_dimensions()
+        .context("cannot decode the cover")?;
 
     std::fs::create_dir_all(&dir).context("cannot create the artwork cache")?;
     let path = dir.join(&key).with_extension(extension(format));

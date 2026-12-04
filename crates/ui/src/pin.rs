@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::drag::Ghost;
 
+/// The id every liked songs pin carries.
+const LIKED_ID: &str = "liked";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PinKind {
@@ -11,6 +14,10 @@ pub enum PinKind {
     Artist,
     Playlist,
     Song,
+    /// The listener's liked songs, which open the library's Songs page.
+    Liked,
+    /// A radio station, which has no page and tunes in when opened.
+    Station,
 }
 
 impl PinKind {
@@ -18,12 +25,16 @@ impl PinKind {
         matches!(self, Self::Artist)
     }
 
-    pub fn icon(self) -> &'static str {
+    /// The glyph that stands for the kind wherever it has no cover of its own: a pin's
+    /// fallback, a library page's hero and empty state, the sidebar's menus.
+    pub const fn icon(self) -> &'static str {
         match self {
             Self::Album => "icons/disc-3.svg",
             Self::Artist => "icons/user.svg",
-            Self::Playlist => "icons/list.svg",
+            Self::Playlist => "icons/list-music.svg",
             Self::Song => "icons/music.svg",
+            Self::Liked => "icons/heart-filled.svg",
+            Self::Station => "icons/radio.svg",
         }
     }
 
@@ -33,6 +44,8 @@ impl PinKind {
             Self::Artist => "kind-artist",
             Self::Playlist => "kind-playlist",
             Self::Song => "kind-song",
+            Self::Liked => "kind-playlist",
+            Self::Station => "kind-station",
         }
     }
 }
@@ -60,6 +73,16 @@ impl Pin {
         }
     }
 
+    /// The pin of the liked songs. Every provider shares the id, and the slug each pin is
+    /// stored under keeps them apart.
+    pub fn liked() -> Self {
+        Self::new(
+            PinKind::Liked,
+            LIKED_ID,
+            i18n::lookup("library-liked-songs", None).to_string(),
+        )
+    }
+
     pub fn cover(mut self, cover: Option<String>) -> Self {
         self.cover = cover;
         self
@@ -74,8 +97,13 @@ impl Pin {
         self.kind == other.kind && self.id == other.id
     }
 
+    /// The name to show. The liked songs are named in the current language rather than by the
+    /// title stored when they were pinned.
     pub fn label(&self) -> SharedString {
-        SharedString::from(self.title.clone())
+        match self.kind {
+            PinKind::Liked => i18n::lookup("library-liked-songs", None),
+            _ => SharedString::from(self.title.clone()),
+        }
     }
 }
 
