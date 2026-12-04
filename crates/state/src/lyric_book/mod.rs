@@ -162,7 +162,7 @@ impl LyricBook {
         let position = playback.position();
         let playing = *playback.state() == PlaybackState::Playing;
         if self.listening.as_ref() != Some(&key) {
-            self.listening = Some(key.clone());
+            self.listening = Some(key);
             self.elapsed = Duration::ZERO;
             self.counted = false;
             self.last_position = position;
@@ -395,7 +395,7 @@ impl LyricBook {
                 this.searching = false;
                 match result {
                     Ok((hits, retained, instrumental)) => {
-                        this.search_results = Some((key, hits.clone()));
+                        this.search_results = Some((key, hits));
                         this.record_answers(row.provider, row.track, retained, instrumental, cx);
                     }
                     Err(error) => {
