@@ -1,0 +1,37 @@
+name: sonoraPLUS Windows executable
+
+on:
+  push:
+    branches: ["codex/build-sonoraplus-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: sonoraplus-windows-release
+          cache-on-failure: true
+      - name: Build Windows executable
+        run: cargo build --release --locked --package sonora
+      - name: Package and verify executable
+        shell: pwsh
+        run: ./packaging/windows/package-sonoraplus.ps1 -OutputDirectory target/sonoraplus-delivery
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SonoraPLUS-Windows-x64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/sonoraplus-delivery/SonoraPLUS.exe
+            target/sonoraplus-delivery/SonoraPLUS-Windows-x64.zip
+            target/sonoraplus-delivery/manifest.json
+            target/sonoraplus-delivery/SHA256SUMS
