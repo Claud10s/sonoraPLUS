@@ -348,7 +348,7 @@ pub fn validate_revision(revision: &Revision) -> Result<()> {
     let mut copy = revision.clone();
     copy.id.clear();
     ensure!(
-        digest(&serde_json::to_vec(&copy)?) == revision.id,
+        digest(&serde_json::to_vec(&copy)?) == revision.id || legacy_digest(&copy)? == revision.id,
         "revision checksum mismatch"
     );
     validate_sheet(&revision.sheet)
@@ -369,4 +369,83 @@ pub(super) fn digest(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Verifies pre-0.51 backups with the original field order and track metadata schema.
+/// The stored revision id stays unchanged so selections and parent links remain valid.
+fn legacy_digest(revision: &Revision) -> Result<String> {
+    #[derive(Serialize)]
+    struct LegacyRevision<'a> {
+        id: &'a str,
+        key: &'a str,
+        provider: &'a str,
+        track: LegacyTrack<'a>,
+        source: &'a str,
+        sheet: &'a Lyrics,
+        parents: &'a [String],
+        created: u64,
+    }
+
+    /// The artist reference schema used by sonoraPLUS 0.47 and earlier.
+    #[derive(Serialize)]
+    struct LegacyArtist<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<&'a str>,
+    }
+
+    /// Only fields that participated in the original revision checksum, in their original order.
+    struct LegacyTrack<'a>(&'a Track);
+
+    impl Serialize for LegacyTrack<'_> {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            use serde::ser::SerializeStruct as _;
+            let track = self.0;
+            let mut out = serializer.serialize_struct("Track", 19)?;
+            macro_rules! fields {
+                ($($field:ident),*) => { $(out.serialize_field(stringify!($field), &track.$field)?;)* };
+            }
+            fields!(id, name, playable, artists);
+            let artists: Vec<_> = track
+                .artist_refs
+                .iter()
+                .map(|artist| LegacyArtist {
+                    name: &artist.name,
+                    id: artist.id.as_deref(),
+                })
+                .collect();
+            out.serialize_field("artist_refs", &artists)?;
+            fields!(
+                album,
+                album_id,
+                cover,
+                duration,
+                added_at,
+                added_by,
+                playcount,
+                popularity,
+                explicit,
+                track_number,
+                disc_number,
+                tags,
+                languages,
+                credits
+            );
+            out.end()
+        }
+    }
+
+    Ok(digest(&serde_json::to_vec(&LegacyRevision {
+        id: &revision.id,
+        key: &revision.key,
+        provider: &revision.provider,
+        track: LegacyTrack(&revision.track),
+        source: &revision.source,
+        sheet: &revision.sheet,
+        parents: &revision.parents,
+        created: revision.created,
+    })?))
 }
