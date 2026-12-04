@@ -629,18 +629,16 @@ impl Aside {
             .flex()
             .flex_col()
             .text_size(theme.text(Text::Body))
-            .on_scroll_wheel(
-                cx.listener(move |this, event: &gpui::ScrollWheelEvent, _, cx| {
-                    let delta = event.delta.pixel_delta(theme.metrics.control_small).y;
-                    if delta < Pixels::ZERO {
-                        this.compact_offset = (this.compact_offset + 1)
-                            .min(plain_len.saturating_sub(this.compact_rows));
-                    } else if delta > Pixels::ZERO {
-                        this.compact_offset = this.compact_offset.saturating_sub(1);
-                    }
-                    cx.notify();
-                }),
-            )
+            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(theme.metrics.control_small).y;
+                if delta < Pixels::ZERO {
+                    this.compact_offset =
+                        (this.compact_offset + 1).min(plain_len.saturating_sub(this.compact_rows));
+                } else if delta > Pixels::ZERO {
+                    this.compact_offset = this.compact_offset.saturating_sub(1);
+                }
+                cx.notify();
+            }))
             .children(rows.into_iter().map(|(text, active)| {
                 div()
                     .h(theme.metrics.control_small)

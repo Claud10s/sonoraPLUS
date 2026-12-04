@@ -62,7 +62,7 @@ impl SettingsView {
                     .flex_none()
                     .line_height(relative(ui::LEADING))
                     .text_size(theme.text(ui::Text::Body))
-                    .child(title.clone()),
+                    .child(title),
             )
             .child(
                 div()
@@ -71,7 +71,7 @@ impl SettingsView {
                     .line_height(relative(ui::LEADING))
                     .text_size(theme.text(ui::Text::Small))
                     .text_color(theme.muted_foreground)
-                    .child(detail.clone()),
+                    .child(detail),
             )
             .child(
                 Button::new("spotify-lyrics-account")
