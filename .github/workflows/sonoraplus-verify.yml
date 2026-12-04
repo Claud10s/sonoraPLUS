@@ -1,0 +1,31 @@
+name: sonoraPLUS verification
+
+on:
+  push:
+    branches: ["codex/update-sonoraplus-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonoraplus-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: sonoraplus-windows
+          cache-on-failure: true
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Compile and lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Lyrics tests
+        run: cargo test --package lyrics --locked
