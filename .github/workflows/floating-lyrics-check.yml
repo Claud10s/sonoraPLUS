@@ -1,0 +1,27 @@
+name: floating lyrics verification
+on:
+  push:
+    branches: [codex/check-floating-lyrics]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: sonoraplus-windows
+          cache-on-failure: true
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Build preview executable
+        run: cargo build --package sonora --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: floating-lyrics-preview
+          path: target/debug/sonora.exe
+          if-no-files-found: error
